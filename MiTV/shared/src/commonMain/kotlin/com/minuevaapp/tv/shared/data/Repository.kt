@@ -102,9 +102,11 @@ class PlaylistStore {
         playlists = data.playlists.toMutableList(),
         activeName = data.activeName,
         defaultTdtSeeded = data.defaultTdtSeeded,
+        defaultXtreamSeeded = data.defaultXtreamSeeded,
         favorites = data.favorites.mapValues { (_, v) -> v.toMutableSet() }.toMutableMap(),
         resumePositions = data.resumePositions.toMutableMap(),
         recentlyViewed = data.recentlyViewed.mapValues { (_, v) -> v.toMutableList() }.toMutableMap(),
+        selectedCategories = data.selectedCategories.toMutableMap(),
         playbackProgress = data.playbackProgress.toMutableMap(),
     )
 
@@ -139,6 +141,21 @@ class PlaylistStore {
                 data.playlists.add(0, defaultTdtPlaylist)
             }
             data.defaultTdtSeeded = true
+            changed = true
+        }
+        val xtreamSeed = defaultXtreamPlaylist
+        if (xtreamSeed != null && !data.defaultXtreamSeeded) {
+            val hasXtream = data.playlists.any {
+                !it.isM3u && (
+                    it.name.equals(xtreamSeed.name, ignoreCase = true) ||
+                        (it.normalizedServerUrl.equals(xtreamSeed.normalizedServerUrl, ignoreCase = true) &&
+                            it.username.trim().equals(xtreamSeed.username, ignoreCase = true))
+                    )
+            }
+            if (!hasXtream) {
+                data.playlists.add(xtreamSeed)
+            }
+            data.defaultXtreamSeeded = true
             changed = true
         }
         if (data.activeName.isNullOrBlank() || data.playlists.none { it.name == data.activeName }) {
@@ -428,6 +445,15 @@ class PlaylistStore {
             ?: data.playbackProgress[raw]
     }
 
+    fun getSelectedCategory(type: String): String =
+        data.selectedCategories[type] ?: "ALL"
+
+    fun setSelectedCategory(type: String, categoryId: String) {
+        if (data.selectedCategories[type] == categoryId) return
+        data.selectedCategories[type] = categoryId
+        persistAsync()
+    }
+
     fun getRecentlyViewed(type: String): List<String> =
         data.recentlyViewed[type]?.toList().orEmpty()
 
@@ -459,6 +485,25 @@ class PlaylistStore {
             type = Playlist.TYPE_M3U,
             m3uUrl = DEFAULT_TDT_URL
         )
+
+        val defaultXtreamPlaylist: Playlist? by lazy {
+            val rawUrl = DefaultIptvConfig.URL.trim()
+            val user = DefaultIptvConfig.USER.trim()
+            val pass = DefaultIptvConfig.PASS.trim()
+            if (rawUrl.isEmpty() || user.isEmpty() || pass.isEmpty()) {
+                null
+            } else {
+                val normalized = normalizeXtreamServerUrl(rawUrl)
+                val name = DefaultIptvConfig.NAME.trim().ifBlank { user }
+                Playlist(
+                    name = name,
+                    serverUrl = normalized,
+                    username = user,
+                    password = pass,
+                    type = Playlist.TYPE_XTREAM
+                )
+            }
+        }
     }
 }
 
@@ -466,7 +511,7 @@ class XtreamRepository(
     val playlist: Playlist,
     private val httpClient: HttpClient
 ) {
-    private val base = playlist.serverUrl.trim().trimEnd('/')
+    private val base = normalizeXtreamServerUrl(playlist.serverUrl)
     private val u = playlist.username.trim()
     private val p = playlist.password
 

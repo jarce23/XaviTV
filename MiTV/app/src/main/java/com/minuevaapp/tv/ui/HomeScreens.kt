@@ -54,6 +54,7 @@ import com.minuevaapp.tv.MiTVApp
 import com.minuevaapp.tv.R
 import com.minuevaapp.tv.data.Playlist
 import com.minuevaapp.tv.data.XtreamRepository
+import com.minuevaapp.tv.data.normalizeXtreamServerUrl
 import com.minuevaapp.tv.ui.theme.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -152,7 +153,10 @@ fun PlaylistsScreen(onReady: () -> Unit) {
             try {
                 val repo = XtreamRepository(p, app.okHttpClient)
                 val r = repo.login()
-                if (r.userInfo?.auth != "1") {
+                val authOk = p.isM3u ||
+                    r.userInfo?.auth == "1" ||
+                    r.userInfo?.status.equals("Active", ignoreCase = true)
+                if (!authOk) {
                     throw IllegalStateException("Credenciales o lista no válidas (${r.userInfo?.status ?: "sin respuesta"})")
                 }
                 // Persistencia síncrona (commit) de la lista y de la lista activa antes de navegar
@@ -292,14 +296,12 @@ fun PlaylistsScreen(onReady: () -> Unit) {
                 }
 
                 val handleSaveXtream = {
-                    val rawUrl = xtreamUrl.trim().let {
-                        if (!it.startsWith("http://", true) && !it.startsWith("https://", true)) "http://$it" else it
-                    }
+                    val normalizedUrl = normalizeXtreamServerUrl(xtreamUrl)
                     val targetPlaylist = Playlist(
                         name = xtreamName.trim().ifBlank { xtreamUser.trim() },
-                        serverUrl = rawUrl,
+                        serverUrl = normalizedUrl,
                         username = xtreamUser.trim(),
-                        password = xtreamPass,
+                        password = xtreamPass.trim(),
                         type = Playlist.TYPE_XTREAM,
                     )
                     val currentEditing = editingPlaylist
@@ -1118,7 +1120,6 @@ private fun HomeTile(
     Column(
         modifier = modifier
             .height(195.dp)
-            .shadow(elevation = if (focused) 14.dp else 6.dp, shape = shape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(
                 shape = shape,

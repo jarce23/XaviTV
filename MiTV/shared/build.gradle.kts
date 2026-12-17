@@ -1,10 +1,70 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
+import java.util.Properties
 
 plugins {
     id("org.jetbrains.kotlin.multiplatform")
     id("org.jetbrains.kotlin.plugin.serialization")
     id("org.jetbrains.compose")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val localProps = Properties().apply {
+    val repoRootLocalProps = rootProject.projectDir.parentFile?.resolve("local.properties")
+    if (repoRootLocalProps != null && repoRootLocalProps.exists()) {
+        repoRootLocalProps.inputStream().use { load(it) }
+    }
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+fun resolveBuildProp(key: String): String {
+    val envVal = System.getenv(key)?.trim()
+    if (!envVal.isNullOrEmpty()) return envVal
+    return localProps.getProperty(key, "").trim()
+}
+
+fun escapeKotlinLiteral(value: String): String =
+    value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("$", "\\$")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+
+val iptvName = resolveBuildProp("DEFAULT_IPTV_NAME")
+val iptvUrl = resolveBuildProp("DEFAULT_IPTV_URL")
+val iptvUser = resolveBuildProp("DEFAULT_IPTV_USER")
+val iptvPass = resolveBuildProp("DEFAULT_IPTV_PASS")
+val generatedSharedIptvDir = layout.buildDirectory.dir("generated/source/iptv/commonMain/kotlin")
+
+val generateSharedIptvConfig by tasks.registering {
+    inputs.property("DEFAULT_IPTV_NAME", iptvName)
+    inputs.property("DEFAULT_IPTV_URL", iptvUrl)
+    inputs.property("DEFAULT_IPTV_USER", iptvUser)
+    inputs.property("DEFAULT_IPTV_PASS", iptvPass)
+    outputs.dir(generatedSharedIptvDir)
+    doLast {
+        val outFile = generatedSharedIptvDir.get().file("com/minuevaapp/tv/shared/data/DefaultIptvConfig.kt").asFile
+        outFile.parentFile.mkdirs()
+        outFile.writeText(
+            """
+            package com.minuevaapp.tv.shared.data
+
+            internal object DefaultIptvConfig {
+                const val NAME: String = "${escapeKotlinLiteral(iptvName)}"
+                const val URL: String = "${escapeKotlinLiteral(iptvUrl)}"
+                const val USER: String = "${escapeKotlinLiteral(iptvUser)}"
+                const val PASS: String = "${escapeKotlinLiteral(iptvPass)}"
+            }
+            """.trimIndent() + "\n",
+            Charsets.UTF_8
+        )
+    }
+}
+
+tasks.withType<KotlinCompilationTask<*>>().configureEach {
+    dependsOn(generateSharedIptvConfig)
 }
 
 kotlin {
@@ -43,6 +103,7 @@ kotlin {
 
     sourceSets {
         val commonMain by getting {
+            kotlin.srcDir(generatedSharedIptvDir)
             dependencies {
                 implementation(compose.runtime)
                 implementation(compose.foundation)

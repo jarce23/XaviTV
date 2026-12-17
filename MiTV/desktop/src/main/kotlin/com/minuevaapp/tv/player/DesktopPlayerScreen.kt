@@ -68,7 +68,9 @@ import java.io.File
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import kotlin.math.abs
@@ -76,11 +78,15 @@ import kotlin.math.abs
 private const val VLC_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-private const val LIVE_CACHING_MS = 600
-private const val VOD_CACHING_MS = 1200
-private const val MAX_AUTO_RETRIES = 3
+private const val LIVE_CACHING_MS = 1200
+private const val VOD_CACHING_MS = 2000
+private const val MAX_AUTO_RETRIES = 6
 private const val FULLSCREEN_CONTROLS_HIDE_DELAY_MS = 3_000L
 private const val PERIODIC_VOD_SAVE_MS = 10_000L
+private const val WATCHDOG_TICK_MS = 2_000L
+private const val LIVE_BUFFERING_STALL_MS = 15_000L
+private const val LIVE_FREEZE_STALL_MS = 12_000L
+private const val HEALTHY_PLAY_RESET_MS = 10_000L
 
 /** Controlador ligero para atajos de teclado de escritorio desde Window.onPreviewKeyEvent. */
 class DesktopPlayerShortcuts(
@@ -140,6 +146,29 @@ fun DesktopPlayerScreen(
     var lastMouseActivityMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var lastScreenX by remember { mutableIntStateOf(-1) }
     var lastScreenY by remember { mutableIntStateOf(-1) }
+
+    // Refs seguras frente a cierres (closures) en el listener de VLCJ y Watchdog
+    val isLiveRef = remember { AtomicBoolean(isLive) }
+    val resumeKeyRef = remember { AtomicReference(resumeKey) }
+    val controlsVisibleRef = remember { AtomicBoolean(controlsVisible) }
+    val isFullscreenRef = remember { AtomicBoolean(isFullscreen) }
+    val isDraggingSliderRef = remember { AtomicBoolean(isDraggingSlider) }
+    val isPlayingRef = remember { AtomicBoolean(isPlaying) }
+    val isBufferingRef = remember { AtomicBoolean(isBuffering) }
+    val bufferingStartedAtMsRef = remember(url) { AtomicLong(System.currentTimeMillis()) }
+    val lastTimeAdvanceMsRef = remember(url) { AtomicLong(System.currentTimeMillis()) }
+    val healthySinceMsRef = remember(url) { AtomicLong(0L) }
+    val onToggleFullscreenRef = remember { AtomicReference(onToggleFullscreen) }
+    SideEffect {
+        isLiveRef.set(isLive)
+        resumeKeyRef.set(resumeKey)
+        controlsVisibleRef.set(controlsVisible)
+        isFullscreenRef.set(isFullscreen)
+        isDraggingSliderRef.set(isDraggingSlider)
+        isPlayingRef.set(isPlaying)
+        isBufferingRef.set(isBuffering)
+        onToggleFullscreenRef.set(onToggleFullscreen)
+    }
 
     val vlcComponentRef = remember { mutableStateOf<CallbackMediaPlayerComponent?>(null) }
     val swingContainerRef = remember { mutableStateOf<JPanel?>(null) }
@@ -259,9 +288,10 @@ fun DesktopPlayerScreen(
         if (autoRetryCount < MAX_AUTO_RETRIES) {
             val next = autoRetryCount + 1
             autoRetryCount = next
+            val delayMs = (1_500L * (1L shl (next - 1).coerceAtMost(4))).coerceAtMost(18_000L)
             statusBanner = "Reconectando stream ($next/$MAX_AUTO_RETRIES)..."
             scope.launch {
-                delay(800L * next)
+                delay(delayMs)
                 reloadTrigger++
             }
         } else {
@@ -270,6 +300,36 @@ fun DesktopPlayerScreen(
             errorMessage =
                 "No se pudo decodificar la señal tras varios intentos ($detail). " +
                     "Puedes reintentar o abrir el canal en una ventana independiente de VLC."
+        }
+    }
+
+    // Watchdog continuo para directos: detecta buffering infinito, cortes silenciosos y congelación de imagen
+    LaunchedEffect(url, isLive, reloadTrigger, errorMessage) {
+        if (!isLive || errorMessage != null) return@LaunchedEffect
+        val nowStart = System.currentTimeMillis()
+        bufferingStartedAtMsRef.set(nowStart)
+        lastTimeAdvanceMsRef.set(nowStart)
+        healthySinceMsRef.set(0L)
+        while (errorMessage == null) {
+            delay(WATCHDOG_TICK_MS)
+            val now = System.currentTimeMillis()
+            if (isBufferingRef.get()) {
+                val bufStart = bufferingStartedAtMsRef.get()
+                if (bufStart > 0L && now - bufStart >= LIVE_BUFFERING_STALL_MS) {
+                    handleStreamFailure("Tiempo de espera de búfer agotado")
+                    break
+                }
+            } else if (isPlayingRef.get()) {
+                val lastAdvance = lastTimeAdvanceMsRef.get()
+                if (lastAdvance > 0L && now - lastAdvance >= LIVE_FREEZE_STALL_MS) {
+                    handleStreamFailure("Señal en directo congelada")
+                    break
+                }
+                val healthySince = healthySinceMsRef.get()
+                if (healthySince > 0L && autoRetryCount > 0 && now - healthySince >= HEALTHY_PLAY_RESET_MS) {
+                    autoRetryCount = 0
+                }
+            }
         }
     }
 
@@ -426,7 +486,7 @@ fun DesktopPlayerScreen(
                             override fun mouseClicked(e: MouseEvent) {
                                 notifyMouseActivity()
                                 if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e)) {
-                                    onToggleFullscreen()
+                                    onToggleFullscreenRef.get().invoke()
                                 }
                             }
                         }
@@ -438,10 +498,21 @@ fun DesktopPlayerScreen(
                         mediaPlayer().events().addMediaPlayerEventListener(
                             object : MediaPlayerEventAdapter() {
                                 override fun opening(mediaPlayer: MediaPlayer) {
+                                    bufferingStartedAtMsRef.compareAndSet(0L, System.currentTimeMillis())
+                                    healthySinceMsRef.set(0L)
                                     SwingUtilities.invokeLater { isBuffering = true }
                                 }
 
                                 override fun buffering(mediaPlayer: MediaPlayer, newCache: Float) {
+                                    val now = System.currentTimeMillis()
+                                    if (newCache < 100f) {
+                                        bufferingStartedAtMsRef.compareAndSet(0L, now)
+                                        healthySinceMsRef.set(0L)
+                                    } else {
+                                        bufferingStartedAtMsRef.set(0L)
+                                        lastTimeAdvanceMsRef.set(now)
+                                        healthySinceMsRef.compareAndSet(0L, now)
+                                    }
                                     SwingUtilities.invokeLater {
                                         if (newCache < 100f) {
                                             isBuffering = true
@@ -454,18 +525,22 @@ fun DesktopPlayerScreen(
                                 }
 
                                 override fun playing(mediaPlayer: MediaPlayer) {
+                                    val now = System.currentTimeMillis()
+                                    bufferingStartedAtMsRef.set(0L)
+                                    lastTimeAdvanceMsRef.set(now)
+                                    healthySinceMsRef.compareAndSet(0L, now)
                                     SwingUtilities.invokeLater {
                                         isBuffering = false
                                         isPlaying = true
                                         statusBanner = null
                                         errorMessage = null
-                                        autoRetryCount = 0
 
-                                        if (!isLive && !seekApplied && resumeKey.isNotEmpty()) {
+                                        val activeResumeKey = resumeKeyRef.get()
+                                        if (!isLiveRef.get() && !seekApplied && activeResumeKey.isNotEmpty()) {
                                             seekApplied = true
-                                            val savedProg = appState.store.getPlaybackProgress(resumeKey)
+                                            val savedProg = appState.store.getPlaybackProgress(activeResumeKey)
                                             val savedPos = savedProg?.resumePositionMs
-                                                ?: appState.store.getResumePosition(resumeKey)
+                                                ?: appState.store.getResumePosition(activeResumeKey)
                                             if (savedPos > 0L) {
                                                 latestPosMsRef.set(savedPos)
                                                 currentPosMs = savedPos
@@ -480,6 +555,9 @@ fun DesktopPlayerScreen(
                                 }
 
                                 override fun videoOutput(mediaPlayer: MediaPlayer, newCount: Int) {
+                                    val now = System.currentTimeMillis()
+                                    bufferingStartedAtMsRef.set(0L)
+                                    lastTimeAdvanceMsRef.set(now)
                                     val dim = runCatching { mediaPlayer.video().videoDimension() }.getOrNull()
                                     SwingUtilities.invokeLater {
                                         isBuffering = false
@@ -496,17 +574,22 @@ fun DesktopPlayerScreen(
 
                                 override fun timeChanged(mediaPlayer: MediaPlayer, newTime: Long) {
                                     val safeTime = newTime.coerceAtLeast(0L)
-                                    latestPosMsRef.set(safeTime)
+                                    val prevTime = latestPosMsRef.getAndSet(safeTime)
                                     val now = System.currentTimeMillis()
+                                    if (safeTime != prevTime || safeTime > 0L) {
+                                        lastTimeAdvanceMsRef.set(now)
+                                        bufferingStartedAtMsRef.set(0L)
+                                        healthySinceMsRef.compareAndSet(0L, now)
+                                    }
                                     val prevUpdate = lastUiTimeUpdateRef.get()
                                     // Evita 4+ recomposiciones/seg cuando las barras están ocultas en pantalla completa
-                                    val minInterval = if (controlsVisible || !isFullscreen) 400L else 1_200L
+                                    val minInterval = if (controlsVisibleRef.get() || !isFullscreenRef.get()) 400L else 1_200L
                                     if (now - prevUpdate >= minInterval && lastUiTimeUpdateRef.compareAndSet(prevUpdate, now)) {
                                         SwingUtilities.invokeLater {
-                                            if (!isDraggingSlider) {
+                                            if (!isDraggingSliderRef.get()) {
                                                 currentPosMs = safeTime
                                             }
-                                            if (isBuffering && safeTime > 0L) {
+                                            if (isBufferingRef.get() && safeTime > 0L) {
                                                 isBuffering = false
                                                 statusBanner = null
                                             }
@@ -523,7 +606,7 @@ fun DesktopPlayerScreen(
 
                                 override fun finished(mediaPlayer: MediaPlayer) {
                                     SwingUtilities.invokeLater {
-                                        if (isLive) {
+                                        if (isLiveRef.get()) {
                                             handleStreamFailure("Corte de emisión en directo")
                                         } else {
                                             isPlaying = false

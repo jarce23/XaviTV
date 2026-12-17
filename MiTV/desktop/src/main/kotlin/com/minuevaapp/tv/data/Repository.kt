@@ -19,10 +19,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import javax.swing.SwingUtilities
@@ -30,6 +34,7 @@ import javax.swing.SwingUtilities
 private data class DesktopStorageData(
     var activeName: String? = null,
     var defaultTdtSeeded: Boolean = false,
+    var defaultXtreamSeeded: Boolean = false,
     var playlists: MutableList<Playlist> = mutableListOf(),
     var favorites: MutableMap<String, MutableSet<String>> = mutableMapOf(),
     var resumePositions: MutableMap<String, Long> = mutableMapOf(),
@@ -63,11 +68,7 @@ class PlaylistStore {
     private val storeFile by lazy { File(storeDir, "store.json") }
     private val backupFile by lazy { File(storeDir, "store.json.bak") }
 
-    private var data: DesktopStorageData = DesktopStorageData(
-        activeName = defaultTdtPlaylist.name,
-        defaultTdtSeeded = true,
-        playlists = mutableListOf(defaultTdtPlaylist)
-    )
+    private var data: DesktopStorageData = DesktopStorageData()
 
     @Volatile
     private var diskLoaded = false
@@ -147,6 +148,21 @@ class PlaylistStore {
             data.defaultTdtSeeded = true
             needsPersist = true
         }
+        val xtreamSeed = defaultXtreamPlaylist
+        if (xtreamSeed != null && !data.defaultXtreamSeeded) {
+            val hasXtream = data.playlists.any {
+                !it.isM3u && (
+                    it.name.equals(xtreamSeed.name, ignoreCase = true) ||
+                        (it.normalizedServerUrl.equals(xtreamSeed.normalizedServerUrl, ignoreCase = true) &&
+                            it.username.trim().equals(xtreamSeed.username, ignoreCase = true))
+                    )
+            }
+            if (!hasXtream) {
+                data.playlists.add(xtreamSeed)
+            }
+            data.defaultXtreamSeeded = true
+            needsPersist = true
+        }
         if (data.activeName.isNullOrBlank() || data.playlists.none { it.name == data.activeName }) {
             val preferred = data.playlists.lastOrNull { !it.name.equals(defaultTdtPlaylist.name, ignoreCase = true) }
                 ?: data.playlists.first()
@@ -215,6 +231,7 @@ class PlaylistStore {
 
     @Synchronized
     fun ensureDefaultPlaylistInjected(): List<Playlist> {
+        var changed = false
         if (data.playlists.isEmpty() || !data.defaultTdtSeeded) {
             val hasTdt = data.playlists.any {
                 it.effectiveM3uUrl.equals(DEFAULT_TDT_URL, ignoreCase = true) ||
@@ -224,10 +241,30 @@ class PlaylistStore {
                 data.playlists.add(0, defaultTdtPlaylist)
             }
             data.defaultTdtSeeded = true
-            persistSync()
+            changed = true
+        }
+        val xtreamSeed = defaultXtreamPlaylist
+        if (xtreamSeed != null && !data.defaultXtreamSeeded) {
+            val hasXtream = data.playlists.any {
+                !it.isM3u && (
+                    it.name.equals(xtreamSeed.name, ignoreCase = true) ||
+                        (it.normalizedServerUrl.equals(xtreamSeed.normalizedServerUrl, ignoreCase = true) &&
+                            it.username.trim().equals(xtreamSeed.username, ignoreCase = true))
+                    )
+            }
+            if (!hasXtream) {
+                data.playlists.add(xtreamSeed)
+            }
+            data.defaultXtreamSeeded = true
+            changed = true
         }
         if (data.activeName.isNullOrBlank() || data.playlists.none { it.name == data.activeName }) {
-            data.activeName = data.playlists.first().name
+            val preferred = data.playlists.lastOrNull { !it.name.equals(defaultTdtPlaylist.name, ignoreCase = true) }
+                ?: data.playlists.first()
+            data.activeName = preferred.name
+            changed = true
+        }
+        if (changed) {
             persistSync()
         }
         return data.playlists.toList()
@@ -541,6 +578,25 @@ class PlaylistStore {
             type = Playlist.TYPE_M3U,
             m3uUrl = DEFAULT_TDT_URL,
         )
+
+        val defaultXtreamPlaylist: Playlist? by lazy {
+            val rawUrl = DefaultIptvConfig.URL.trim()
+            val user = DefaultIptvConfig.USER.trim()
+            val pass = DefaultIptvConfig.PASS.trim()
+            if (rawUrl.isEmpty() || user.isEmpty() || pass.isEmpty()) {
+                null
+            } else {
+                val normalized = normalizeXtreamServerUrl(rawUrl)
+                val name = DefaultIptvConfig.NAME.trim().ifBlank { user }
+                Playlist(
+                    name = name,
+                    serverUrl = normalized,
+                    username = user,
+                    password = pass,
+                    type = Playlist.TYPE_XTREAM,
+                )
+            }
+        }
     }
 }
 
@@ -548,7 +604,7 @@ class XtreamRepository(
     val playlist: Playlist,
     private val httpClient: OkHttpClient,
 ) {
-    private val base = playlist.serverUrl.trim().trimEnd('/')
+    private val base = normalizeXtreamServerUrl(playlist.serverUrl)
     private val u = playlist.username.trim()
     private val p = playlist.password
     private val gson by lazy { Gson() }
@@ -560,6 +616,98 @@ class XtreamRepository(
             .addConverterFactory(GsonConverterFactory.create(gson))
             .build()
             .create(XtreamApi::class.java)
+    }
+
+    private fun fnv1a64Hex(input: String): String {
+        val clean = input.trim().lowercase()
+        var hash = -3750763034362895579L
+        for (i in clean.indices) {
+            hash = hash xor clean[i].code.toLong()
+            hash *= 1099511628211L
+        }
+        return hash.toULong().toString(16)
+    }
+
+    private fun xtreamCacheFile(action: String): File? = runCatching {
+        val dir = File(System.getProperty("user.home"), ".xavitv/cache/xtream").apply { mkdirs() }
+        File(dir, "xt_${fnv1a64Hex("$base|$u|$action")}.json")
+    }.getOrNull()
+
+    private fun <T> parseJsonArrayFile(file: File, arrayClass: Class<Array<T>>): List<T> {
+        BufferedReader(InputStreamReader(file.inputStream(), StandardCharsets.UTF_8), 64 * 1024).use { reader ->
+            return gson.fromJson(reader, arrayClass)?.toList().orEmpty()
+        }
+    }
+
+    private fun <T> fetchXtreamArrayCached(
+        action: String,
+        arrayClass: Class<Array<T>>,
+        forceRefresh: Boolean,
+    ): List<T> {
+        val cacheFile = xtreamCacheFile(action)
+        if (!forceRefresh && cacheFile != null && cacheFile.exists() && cacheFile.length() > 2L) {
+            val ageMs = System.currentTimeMillis() - cacheFile.lastModified()
+            if (ageMs in 0..XTREAM_DISK_CACHE_TTL_MS) {
+                runCatching { return parseJsonArrayFile(cacheFile, arrayClass) }
+            }
+        }
+
+        val parsedBase = base.toHttpUrlOrNull()
+            ?: throw IllegalStateException("URL de servidor Xtream no válida")
+        val url = parsedBase.newBuilder()
+            .addPathSegment("player_api.php")
+            .addQueryParameter("action", action)
+            .addQueryParameter("username", u)
+            .addQueryParameter("password", p)
+            .build()
+
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "XaviTV/2.0 (Windows Desktop)")
+            .build()
+
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("HTTP ${response.code} al consultar $action")
+                }
+                val body = response.body ?: throw IllegalStateException("Respuesta vacía en $action")
+                if (cacheFile != null) {
+                    val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+                    body.byteStream().use { input ->
+                        tmp.outputStream().use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        }
+                    }
+                    val parsed = parseJsonArrayFile(tmp, arrayClass)
+                    runCatching {
+                        java.nio.file.Files.move(
+                            tmp.toPath(),
+                            cacheFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                        )
+                    }.getOrElse {
+                        java.nio.file.Files.move(
+                            tmp.toPath(),
+                            cacheFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                        )
+                    }
+                    parsed
+                } else {
+                    BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8), 64 * 1024).use { reader ->
+                        gson.fromJson(reader, arrayClass)?.toList().orEmpty()
+                    }
+                }
+            }
+        } catch (netEx: Throwable) {
+            if (cacheFile != null && cacheFile.exists() && cacheFile.length() > 2L) {
+                runCatching { parseJsonArrayFile(cacheFile, arrayClass) }.getOrElse { throw netEx }
+            } else {
+                throw netEx
+            }
+        }
     }
 
     private val liveMutex = Mutex()
@@ -636,8 +784,12 @@ class XtreamRepository(
             if (!forceRefresh) liveCache?.let { return@withLock it }
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val catsDeferred = async { api.liveCategories(u, p) }
-                    val streamsDeferred = async { api.liveStreams(u, p) }
+                    val catsDeferred = async {
+                        fetchXtreamArrayCached("get_live_categories", Array<Category>::class.java, forceRefresh)
+                    }
+                    val streamsDeferred = async {
+                        fetchXtreamArrayCached("get_live_streams", Array<LiveStream>::class.java, forceRefresh)
+                    }
                     (catsDeferred.await() to streamsDeferred.await()).also { liveCache = it }
                 }
             }
@@ -653,8 +805,12 @@ class XtreamRepository(
             if (!forceRefresh) vodCache?.let { return@withLock it }
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val catsDeferred = async { api.vodCategories(u, p) }
-                    val streamsDeferred = async { api.vodStreams(u, p) }
+                    val catsDeferred = async {
+                        fetchXtreamArrayCached("get_vod_categories", Array<Category>::class.java, forceRefresh)
+                    }
+                    val streamsDeferred = async {
+                        fetchXtreamArrayCached("get_vod_streams", Array<VodStream>::class.java, forceRefresh)
+                    }
                     (catsDeferred.await() to streamsDeferred.await()).also { vodCache = it }
                 }
             }
@@ -670,8 +826,12 @@ class XtreamRepository(
             if (!forceRefresh) seriesCache?.let { return@withLock it }
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val catsDeferred = async { api.seriesCategories(u, p) }
-                    val itemsDeferred = async { api.series(u, p) }
+                    val catsDeferred = async {
+                        fetchXtreamArrayCached("get_series_categories", Array<Category>::class.java, forceRefresh)
+                    }
+                    val itemsDeferred = async {
+                        fetchXtreamArrayCached("get_series", Array<Series>::class.java, forceRefresh)
+                    }
                     (catsDeferred.await() to itemsDeferred.await()).also { seriesCache = it }
                 }
             }
@@ -923,6 +1083,7 @@ class XtreamRepository(
 
     companion object {
         private const val EPG_CACHE_TTL_MS = 120_000L
+        private const val XTREAM_DISK_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
 
         fun decodeB64(s: String?): String =
             if (s.isNullOrEmpty()) "" else runCatching {

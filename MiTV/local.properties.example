@@ -1,0 +1,8 @@
+# Optional Android SDK path (needed for Android builds):
+# sdk.dir=C:\\path\\to\\android-sdk
+
+# Optional default Xtream Codes IPTV list (injected at compile time; leave empty to ship only TDT España)
+DEFAULT_IPTV_NAME=MiListaIPTV
+DEFAULT_IPTV_URL=http://servidor.ejemplo.com:80
+DEFAULT_IPTV_USER=tu_usuario
+DEFAULT_IPTV_PASS=tu_clave

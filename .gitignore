@@ -12,6 +12,9 @@ build/
 *.ipr
 *.iws
 local.properties
+**/local.properties
+**/generated/iptv/**
+**/DefaultIptvConfig.kt
 xcuserdata/
 **/xcuserdata/
 DerivedData/

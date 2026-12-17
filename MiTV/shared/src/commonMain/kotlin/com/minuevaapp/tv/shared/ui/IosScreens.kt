@@ -99,19 +99,12 @@ class SharedAppState {
     private val _refreshFeedback = MutableStateFlow<String?>(null)
     val refreshFeedback: StateFlow<String?> = _refreshFeedback.asStateFlow()
 
-    // Persistencia en memoria de la categoría activa por sección (TV, Películas, Series, Favoritos)
-    val selectedCategoryByKind: MutableMap<CatalogKind, String> = mutableMapOf(
-        CatalogKind.LIVE to "ALL",
-        CatalogKind.MOVIES to "ALL",
-        CatalogKind.SERIES to "ALL",
-        CatalogKind.FAVORITES to "ALL"
-    )
-
+    // Persistencia de la categoría activa por sección (delegada a PlaylistStore para sobrevivir a reinicios)
     fun getSelectedCategory(kind: CatalogKind): String =
-        selectedCategoryByKind[kind] ?: "ALL"
+        store.getSelectedCategory(kind.name)
 
     fun setSelectedCategory(kind: CatalogKind, categoryId: String) {
-        selectedCategoryByKind[kind] = categoryId
+        store.setSelectedCategory(kind.name, categoryId)
     }
 
     // Persistencia en memoria de la posición de scroll por clave "${kind}_${categoryId}"
@@ -1306,9 +1299,7 @@ fun IosPlaylistsScreen(onConnected: () -> Unit) {
                 Button(
                     onClick = {
                         val newPlaylist = if (selectedType == Playlist.TYPE_XTREAM) {
-                            val normalizedHost = host.trim().let {
-                                if (!it.startsWith("http://", true) && !it.startsWith("https://", true)) "http://$it" else it
-                            }.trimEnd('/')
+                            val normalizedHost = normalizeXtreamServerUrl(host)
                             Playlist(
                                 name = name.trim().ifBlank { "Servidor Xtream" },
                                 serverUrl = normalizedHost,
@@ -2091,7 +2082,10 @@ fun IosCatalogScreen(
         runCatching {
             when (kind) {
                 CatalogKind.LIVE -> {
-                    val (cats, items) = repo.live(forceRefresh = false)
+                    val (cats, items) = withContext(Dispatchers.Default) {
+                        val (c, s) = repo.live(forceRefresh = false)
+                        c to s.distinctBy { it.streamId }
+                    }
                     categories = listOf(allCat, recentCat) + cats
                     liveItems = items
                     if (selectedLiveChannel == null || items.none { it.streamId == selectedLiveChannel?.streamId }) {
@@ -2101,19 +2095,31 @@ fun IosCatalogScreen(
                     }
                 }
                 CatalogKind.MOVIES -> {
-                    val (cats, items) = repo.vod(forceRefresh = false)
+                    val (cats, items) = withContext(Dispatchers.Default) {
+                        val (c, s) = repo.vod(forceRefresh = false)
+                        c to s.distinctBy { it.streamId }
+                    }
                     categories = listOf(allCat, recentCat) + cats
                     movieItems = items
                 }
                 CatalogKind.SERIES -> {
-                    val (cats, items) = repo.series(forceRefresh = false)
+                    val (cats, items) = withContext(Dispatchers.Default) {
+                        val (c, s) = repo.series(forceRefresh = false)
+                        c to s.distinctBy { it.seriesId }
+                    }
                     categories = listOf(allCat, recentCat) + cats
                     seriesItems = items
                 }
                 CatalogKind.FAVORITES -> {
-                    liveItems = runCatching { repo.live(forceRefresh = false).second }.getOrDefault(emptyList())
-                    movieItems = runCatching { repo.vod(forceRefresh = false).second }.getOrDefault(emptyList())
-                    seriesItems = runCatching { repo.series(forceRefresh = false).second }.getOrDefault(emptyList())
+                    val (l, v, s) = withContext(Dispatchers.Default) {
+                        val l = runCatching { repo.live(forceRefresh = false).second.distinctBy { it.streamId } }.getOrDefault(emptyList())
+                        val v = runCatching { repo.vod(forceRefresh = false).second.distinctBy { it.streamId } }.getOrDefault(emptyList())
+                        val s = runCatching { repo.series(forceRefresh = false).second.distinctBy { it.seriesId } }.getOrDefault(emptyList())
+                        Triple(l, v, s)
+                    }
+                    liveItems = l
+                    movieItems = v
+                    seriesItems = s
                 }
             }
         }.onFailure { e ->
@@ -2148,32 +2154,56 @@ fun IosCatalogScreen(
         recentSeriesIds.mapNotNull { map[it] }
     }
 
-    val filteredLive = remember(liveItems, selectedCategory, debouncedQuery, recentLiveList) {
-        val base = when (selectedCategory) {
-            "ALL" -> liveItems
-            "RECENT" -> recentLiveList
-            else -> liveItems.filter { it.categoryId == selectedCategory }
+    val filteredLive by produceState(
+        initialValue = emptyList<LiveStream>(),
+        liveItems,
+        selectedCategory,
+        debouncedQuery,
+        recentLiveList
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val base = when (selectedCategory) {
+                "ALL" -> liveItems
+                "RECENT" -> recentLiveList
+                else -> liveItems.filter { it.categoryId == selectedCategory }
+            }
+            val q = debouncedQuery.trim()
+            if (q.isEmpty()) base else base.filter { it.name.matchesSearch(q) }
         }
-        val q = debouncedQuery.trim()
-        if (q.isEmpty()) base else base.filter { it.name.matchesSearch(q) }
     }
-    val filteredMovies = remember(movieItems, selectedCategory, debouncedQuery, recentMovieList) {
-        val base = when (selectedCategory) {
-            "ALL" -> movieItems
-            "RECENT" -> recentMovieList
-            else -> movieItems.filter { it.categoryId == selectedCategory }
+    val filteredMovies by produceState(
+        initialValue = emptyList<VodStream>(),
+        movieItems,
+        selectedCategory,
+        debouncedQuery,
+        recentMovieList
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val base = when (selectedCategory) {
+                "ALL" -> movieItems
+                "RECENT" -> recentMovieList
+                else -> movieItems.filter { it.categoryId == selectedCategory }
+            }
+            val q = debouncedQuery.trim()
+            if (q.isEmpty()) base else base.filter { it.name.matchesSearch(q) }
         }
-        val q = debouncedQuery.trim()
-        if (q.isEmpty()) base else base.filter { it.name.matchesSearch(q) }
     }
-    val filteredSeries = remember(seriesItems, selectedCategory, debouncedQuery, recentSeriesList) {
-        val base = when (selectedCategory) {
-            "ALL" -> seriesItems
-            "RECENT" -> recentSeriesList
-            else -> seriesItems.filter { it.categoryId == selectedCategory }
+    val filteredSeries by produceState(
+        initialValue = emptyList<Series>(),
+        seriesItems,
+        selectedCategory,
+        debouncedQuery,
+        recentSeriesList
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val base = when (selectedCategory) {
+                "ALL" -> seriesItems
+                "RECENT" -> recentSeriesList
+                else -> seriesItems.filter { it.categoryId == selectedCategory }
+            }
+            val q = debouncedQuery.trim()
+            if (q.isEmpty()) base else base.filter { it.name.matchesSearch(q) }
         }
-        val q = debouncedQuery.trim()
-        if (q.isEmpty()) base else base.filter { it.name.matchesSearch(q) }
     }
 
     val title = when (kind) {
@@ -2508,7 +2538,7 @@ fun IosCatalogScreen(
                                                         }
                                                     }
                                                 } else {
-                                                    items(filteredLive, key = { it.streamId }) { ch ->
+                                                    items(filteredLive, key = { it.streamId }, contentType = { "live_channel" }) { ch ->
                                                         LiveChannelCard(
                                                             ch = ch,
                                                             isFav = favLive.contains(ch.streamId),
@@ -2673,7 +2703,7 @@ fun IosCatalogScreen(
                                                     }
                                                 }
                                             } else {
-                                                items(filteredLive, key = { it.streamId }) { ch ->
+                                                items(filteredLive, key = { it.streamId }, contentType = { "live_channel" }) { ch ->
                                                     LiveChannelCard(
                                                         ch = ch,
                                                         isFav = favLive.contains(ch.streamId),
@@ -2757,7 +2787,7 @@ fun IosCatalogScreen(
                                                 }
                                             }
                                         } else {
-                                            items(filteredMovies, key = { it.streamId }) { m ->
+                                            items(filteredMovies, key = { it.streamId }, contentType = { "poster_movie" }) { m ->
                                                 IosPosterCard(
                                                     title = m.name,
                                                     image = m.icon,
@@ -2847,7 +2877,7 @@ fun IosCatalogScreen(
                                                 }
                                             }
                                         } else {
-                                            items(filteredSeries, key = { it.seriesId }) { s ->
+                                            items(filteredSeries, key = { it.seriesId }, contentType = { "poster_series" }) { s ->
                                                 IosPosterCard(
                                                     title = s.name,
                                                     image = s.cover,
@@ -3322,14 +3352,20 @@ fun IosSearchScreen(
     }
 
     val q = debouncedQuery.trim()
-    val liveMatches = remember(q, liveAll) {
-        if (q.length < 2) emptyList() else liveAll.filter { it.name.matchesSearch(q) }.take(30)
+    val liveMatches by produceState(emptyList<LiveStream>(), q, liveAll) {
+        value = if (q.length < 2) emptyList() else withContext(Dispatchers.Default) {
+            liveAll.filter { it.name.matchesSearch(q) }.distinctBy { it.streamId }.take(30)
+        }
     }
-    val vodMatches = remember(q, vodAll) {
-        if (q.length < 2) emptyList() else vodAll.filter { it.name.matchesSearch(q) }.take(30)
+    val vodMatches by produceState(emptyList<VodStream>(), q, vodAll) {
+        value = if (q.length < 2) emptyList() else withContext(Dispatchers.Default) {
+            vodAll.filter { it.name.matchesSearch(q) }.distinctBy { it.streamId }.take(30)
+        }
     }
-    val seriesMatches = remember(q, seriesAll) {
-        if (q.length < 2) emptyList() else seriesAll.filter { it.name.matchesSearch(q) }.take(30)
+    val seriesMatches by produceState(emptyList<Series>(), q, seriesAll) {
+        value = if (q.length < 2) emptyList() else withContext(Dispatchers.Default) {
+            seriesAll.filter { it.name.matchesSearch(q) }.distinctBy { it.seriesId }.take(30)
+        }
     }
 
     IosAppScaffold(title = "Búsqueda Global", onBack = onBack) {

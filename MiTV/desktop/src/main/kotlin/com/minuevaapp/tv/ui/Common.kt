@@ -664,6 +664,23 @@ fun PosterCard(
                         )
                     )
             )
+            if (clampedProgress >= 0.95f) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .background(BetisGreenDark.copy(alpha = 0.92f), RoundedCornerShape(6.dp))
+                        .border(1.dp, GoldLight, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "✓ Visto",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GoldLight,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
             if (isFavorite) {
                 Box(
                     Modifier

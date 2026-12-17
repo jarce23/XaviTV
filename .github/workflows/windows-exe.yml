@@ -36,6 +36,11 @@ jobs:
 
       - name: Build Windows Executables (.exe Installer & Portable)
         shell: pwsh
+        env:
+          DEFAULT_IPTV_NAME: ${{ secrets.DEFAULT_IPTV_NAME }}
+          DEFAULT_IPTV_URL: ${{ secrets.DEFAULT_IPTV_URL }}
+          DEFAULT_IPTV_USER: ${{ secrets.DEFAULT_IPTV_USER }}
+          DEFAULT_IPTV_PASS: ${{ secrets.DEFAULT_IPTV_PASS }}
         run: |
           if (Test-Path "MiTV\gradlew.bat") {
             Set-Location "MiTV"

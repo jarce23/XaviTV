@@ -354,14 +354,7 @@ actual fun NativeVideoPlayer(
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onClose: () -> Unit
 ) {
-    LaunchedEffect(Unit) {
-        runCatching {
-            val session = AVAudioSession.sharedInstance()
-            session.setCategory(AVAudioSessionCategoryPlayback, null)
-            session.setMode(AVAudioSessionModeMoviePlayback, null)
-            session.setActive(true, null)
-        }
-    }
+    // La sesión AVAudioSession es gestionada íntegramente por VLCPlayerHostView con AirPlay y Bluetooth A2DP
 
     val candidates = remember(url, isLive) { buildIosCandidateStreamUrls(url, isLive) }
     var candidateIndex by remember(url) { mutableStateOf(0) }
@@ -375,6 +368,7 @@ actual fun NativeVideoPlayer(
     var showOverlayBar by remember { mutableStateOf(true) }
     var lastInteractionTick by remember { mutableStateOf(0) }
     var hostViewRef by remember { mutableStateOf<UIView?>(null) }
+    var useCleanEngineRecreate by remember(url) { mutableStateOf(false) }
 
     val latestOnSavePosition by rememberUpdatedState(onSavePosition)
     val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
@@ -413,54 +407,119 @@ actual fun NativeVideoPlayer(
         }
         statusLabel = "VLCKit • Conectando $formatTag..."
 
-        val playSel = if (isLive) NSSelectorFromString("playStreamUrl:") else NSSelectorFromString("playVodUrl:")
+        val playSel = when {
+            useCleanEngineRecreate && isLive -> NSSelectorFromString("recreateAndPlayLiveUrl:")
+            useCleanEngineRecreate && !isLive -> NSSelectorFromString("recreateAndPlayVodUrl:")
+            isLive -> NSSelectorFromString("playStreamUrl:")
+            else -> NSSelectorFromString("playVodUrl:")
+        }
+        val fallbackPlaySel = if (isLive) NSSelectorFromString("playStreamUrl:") else NSSelectorFromString("playVodUrl:")
         val safeUrl = currentStreamUrl.trim().ifBlank { "" }
         val nsUrl = NSString.create(string = safeUrl)
-        (hostView as? NSObject)?.performSelector(playSel, withObject = nsUrl)
+        val nsHost = hostView as? NSObject
+        if (nsHost != null) {
+            if (nsHost.respondsToSelector(playSel)) {
+                nsHost.performSelector(playSel, withObject = nsUrl)
+            } else {
+                nsHost.performSelector(fallbackPlaySel, withObject = nsUrl)
+            }
+        }
+        useCleanEngineRecreate = false
 
         val aspectSel = NSSelectorFromString("setAspectRatio:")
         val safeRatio = aspectRatios.getOrNull(currentAspectIndex) ?: "DEFAULT"
         val nsRatio = NSString.create(string = safeRatio)
-        (hostView as? NSObject)?.performSelector(aspectSel, withObject = nsRatio)
+        nsHost?.performSelector(aspectSel, withObject = nsRatio)
     }
 
-    // Supervisión periódica cada 1s: telemetría, reconexión automática, reanudación VOD y guardado continuo
+    // Supervisión periódica cada 1s: telemetría, watchdog anti-congelación, backoff exponencial y guardado continuo
     LaunchedEffect(currentStreamUrl, reloadSalt, hostViewRef) {
         val hostView = hostViewRef ?: return@LaunchedEffect
         var tickCount = 0
+        var stallSeconds = 0
+        var healthyPlayTicks = 0
+
+        suspend fun triggerReconnect(reasonPrefix: String) {
+            if (candidateIndex + 1 < candidates.size && autoReconnectAttempts == 0) {
+                candidateIndex += 1
+                statusLabel = "Conmutando variante (${candidateIndex + 1}/${candidates.size})..."
+                return
+            }
+            if (isLive && autoReconnectAttempts < 6) {
+                val nextAttempt = autoReconnectAttempts + 1
+                autoReconnectAttempts = nextAttempt
+                val delayMs = (1_500L * (1L shl (nextAttempt - 1).coerceAtMost(4))).coerceAtMost(18_000L)
+                statusLabel = "$reasonPrefix ($nextAttempt/6)..."
+                delay(delayMs)
+                useCleanEngineRecreate = nextAttempt >= 2
+                if (candidates.size > 1) {
+                    candidateIndex = (candidateIndex + 1) % candidates.size
+                } else {
+                    candidateIndex = 0
+                }
+                reloadSalt += 1
+            } else {
+                hasPlaybackError = true
+                showOverlayBar = true
+                statusLabel = "Fallo de decodificación. Reintenta o abre en VLC externo"
+            }
+        }
+
         while (true) {
             delay(1000L)
             tickCount++
 
+            val nsHost = hostView as? NSObject
             val errSel = NSSelectorFromString("getHasErrorNumber")
-            val hasErr = ((hostView as? NSObject)?.performSelector(errSel) as? NSNumber)?.boolValue
-                ?: ((hostView as? NSObject)?.valueForKey("currentHasError") as? NSNumber)?.boolValue
+            val hasErr = (nsHost?.performSelector(errSel) as? NSNumber)?.boolValue
+                ?: (nsHost?.valueForKey("currentHasError") as? NSNumber)?.boolValue
                 ?: false
 
+            val stateCodeSel = NSSelectorFromString("getPlayerStateCode")
+            val stateCode = if (nsHost?.respondsToSelector(stateCodeSel) == true) {
+                (nsHost.performSelector(stateCodeSel) as? NSNumber)?.intValue ?: -1
+            } else {
+                -1
+            }
+            val secSinceProgressSel = NSSelectorFromString("getSecondsSinceLastProgress")
+            val secSinceProgress = if (nsHost?.respondsToSelector(secSinceProgressSel) == true) {
+                (nsHost.performSelector(secSinceProgressSel) as? NSNumber)?.doubleValue ?: 0.0
+            } else {
+                0.0
+            }
+
             if (hasErr && !hasPlaybackError) {
-                if (candidateIndex + 1 < candidates.size) {
-                    candidateIndex += 1
-                    statusLabel = "Conmutando variante (${candidateIndex + 1}/${candidates.size})..."
-                    break
-                } else if (isLive && autoReconnectAttempts < 3) {
-                    val nextAttempt = autoReconnectAttempts + 1
-                    autoReconnectAttempts = nextAttempt
-                    statusLabel = "Reconectando señal ($nextAttempt/3)..."
-                    delay(1_500L * nextAttempt)
-                    candidateIndex = 0
-                    reloadSalt += 1
-                    break
-                } else {
-                    hasPlaybackError = true
-                    showOverlayBar = true
-                    statusLabel = "Fallo de decodificación. Reintenta o abre en VLC externo"
-                }
+                triggerReconnect("Reconectando señal")
+                break
             } else if (!hasPlaybackError) {
-                val isPlayingNum = (hostView as? NSObject)?.performSelector(NSSelectorFromString("getIsPlayingNumber")) as? NSNumber
+                val isPlayingNum = nsHost?.performSelector(NSSelectorFromString("getIsPlayingNumber")) as? NSNumber
                 val playingNow = isPlayingNum?.boolValue ?: isPlaying
-                if (playingNow && autoReconnectAttempts > 0) {
-                    autoReconnectAttempts = 0
+
+                if (isLive) {
+                    val isStuckState = stateCode == 1 || stateCode == 2 || stateCode == 0
+                    val isFrozenPlaying = playingNow && secSinceProgress >= 14.0
+                    if (isStuckState || isFrozenPlaying) {
+                        stallSeconds++
+                        healthyPlayTicks = 0
+                    } else if (playingNow) {
+                        stallSeconds = 0
+                        healthyPlayTicks++
+                        if (autoReconnectAttempts > 0 && healthyPlayTicks >= 10) {
+                            autoReconnectAttempts = 0
+                        }
+                    }
+
+                    if (stallSeconds >= 14) {
+                        triggerReconnect("Stream congelado · Reconectando")
+                        break
+                    }
+                } else if (playingNow && autoReconnectAttempts > 0) {
+                    healthyPlayTicks++
+                    if (healthyPlayTicks >= 10) {
+                        autoReconnectAttempts = 0
+                    }
                 }
+
                 if (isPlaying != playingNow) {
                     isPlaying = playingNow
                 }
@@ -469,10 +528,10 @@ actual fun NativeVideoPlayer(
                     currentStreamUrl.contains(".m3u8", ignoreCase = true) -> "HLS (.m3u8)"
                     else -> "Stream directo"
                 }
-                statusLabel = if (isPlaying) {
-                    if (isLive) "VLCKit • En directo ($formatTag)" else "VLCKit • Reproduciendo"
-                } else {
-                    "VLCKit • En pausa"
+                statusLabel = when {
+                    isPlaying -> if (isLive) "VLCKit • En directo ($formatTag)" else "VLCKit • Reproduciendo"
+                    stateCode == 1 || stateCode == 2 -> "VLCKit • Conectando $formatTag..."
+                    else -> "VLCKit • En pausa"
                 }
             }
 
@@ -530,7 +589,13 @@ actual fun NativeVideoPlayer(
                     latestOnSavePosition(finalPos)
                 }
             }
-            (hostView as? NSObject)?.performSelector(NSSelectorFromString("stopStream"))
+            val nsHost = hostView as? NSObject
+            val releaseSel = NSSelectorFromString("releaseResources")
+            if (nsHost?.respondsToSelector(releaseSel) == true) {
+                nsHost.performSelector(releaseSel)
+            } else {
+                nsHost?.performSelector(NSSelectorFromString("stopStream"))
+            }
             hostViewRef = null
             trimPlatformMemory()
         }

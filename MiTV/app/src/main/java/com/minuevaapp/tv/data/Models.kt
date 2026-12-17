@@ -1,11 +1,27 @@
 package com.minuevaapp.tv.data
 
+import androidx.compose.runtime.Immutable
 import com.google.gson.JsonElement
 import com.google.gson.annotations.SerializedName
+
+/** Normaliza la URL base de un servidor Xtream Codes eliminando espacios y barras `/` finales. */
+fun normalizeXtreamServerUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val withScheme = if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        "http://$trimmed"
+    } else {
+        trimmed
+    }
+    return withScheme.trimEnd('/')
+}
 
 // Modelos de la API Xtream Codes (player_api.php) y listas M3U.
 // Se usan String en casi todo porque los servidores devuelven tipos inconsistentes.
 
+@Immutable
 data class Playlist(
     val name: String,
     val serverUrl: String,
@@ -22,6 +38,9 @@ data class Playlist(
 
     val effectiveM3uUrl: String
         get() = m3uUrl?.takeIf { it.isNotBlank() } ?: serverUrl
+
+    val normalizedServerUrl: String
+        get() = normalizeXtreamServerUrl(serverUrl)
 
     companion object {
         const val TYPE_XTREAM = "XTREAM"
@@ -50,11 +69,13 @@ data class ServerInfo(
     val timezone: String?,
 )
 
+@Immutable
 data class Category(
     @SerializedName("category_id") val id: String,
     @SerializedName("category_name") val name: String?,
 )
 
+@Immutable
 data class LiveStream(
     val num: String? = null,
     val name: String?,
@@ -67,6 +88,7 @@ data class LiveStream(
     val directUrl: String? = null,
 )
 
+@Immutable
 data class VodStream(
     val name: String?,
     @SerializedName("stream_id") val streamId: String,
@@ -78,6 +100,7 @@ data class VodStream(
     val directUrl: String? = null,
 )
 
+@Immutable
 data class Series(
     @SerializedName("series_id") val seriesId: String,
     val name: String?,
@@ -161,6 +184,7 @@ data class EpgListing(
     @SerializedName("stop_timestamp") val stopTs: String?,
 )
 
+@Immutable
 data class PlaybackProgress(
     @SerializedName("positionMs") val positionMs: Long = 0L,
     @SerializedName("durationMs") val durationMs: Long = 0L,

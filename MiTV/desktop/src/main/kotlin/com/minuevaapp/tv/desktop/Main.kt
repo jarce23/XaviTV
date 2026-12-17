@@ -2,7 +2,6 @@ package com.minuevaapp.tv.desktop
 
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -10,11 +9,17 @@ import androidx.compose.ui.window.*
 import com.minuevaapp.tv.data.Series
 import com.minuevaapp.tv.data.VodStream
 import com.minuevaapp.tv.player.ActiveDesktopPlayerBridge
+import com.minuevaapp.tv.player.DesktopFullscreenController
 import com.minuevaapp.tv.player.DesktopPlayerScreen
 import com.minuevaapp.tv.player.VlcRuntimeManager
 import com.minuevaapp.tv.ui.*
 import com.minuevaapp.tv.ui.theme.MiTVTheme
 import java.awt.Dimension
+import java.awt.KeyEventDispatcher
+import java.awt.KeyboardFocusManager
+import java.awt.event.KeyEvent as AwtKeyEvent
+import javax.swing.SwingUtilities
+import javax.swing.text.JTextComponent
 
 sealed class DesktopScreen {
     data object Playlists : DesktopScreen()
@@ -48,6 +53,8 @@ fun main() {
             position = WindowPosition.Aligned(Alignment.Center),
             size = DpSize(1280.dp, 800.dp)
         )
+        val fullscreenController = remember { DesktopFullscreenController() }
+        var isFullscreen by remember { mutableStateOf(false) }
 
         // Arranque instantáneo: renderiza directamente la pantalla principal sin bloquear el hilo UI
         val stack = remember {
@@ -72,16 +79,29 @@ fun main() {
             }
         }
 
-        fun toggleFullscreen() {
-            windowState.placement = if (windowState.placement == WindowPlacement.Fullscreen) {
-                WindowPlacement.Floating
-            } else {
-                WindowPlacement.Fullscreen
+        var windowRef by remember { mutableStateOf<androidx.compose.ui.awt.ComposeWindow?>(null) }
+
+        fun setFullscreen(enable: Boolean) {
+            val win = windowRef ?: return
+            val applyAction = {
+                isFullscreen = fullscreenController.setFullscreen(win, enable, windowState)
             }
+            if (SwingUtilities.isEventDispatchThread()) {
+                applyAction()
+            } else {
+                SwingUtilities.invokeLater(applyAction)
+            }
+        }
+
+        fun toggleFullscreen() {
+            setFullscreen(!isFullscreen)
         }
 
         Window(
             onCloseRequest = {
+                if (isFullscreen) {
+                    setFullscreen(false)
+                }
                 ActiveDesktopPlayerBridge.shortcuts?.onSaveBeforeExit?.invoke()
                 appState.store.flushPendingSavesSync()
                 VlcRuntimeManager.shutdown()
@@ -90,68 +110,108 @@ fun main() {
             state = windowState,
             title = "XaviTV",
             icon = painterResource("app_logo.png"),
-            onPreviewKeyEvent = { event ->
-                val isPlayerActive = stack.lastOrNull() is DesktopScreen.Player
-                if (event.type == KeyEventType.KeyDown && isPlayerActive) {
-                    val shortcuts = ActiveDesktopPlayerBridge.shortcuts
-                    when (event.key) {
-                        Key.Spacebar -> {
-                            shortcuts?.onTogglePlayPause?.invoke()
-                            true
-                        }
-                        Key.DirectionLeft -> {
-                            shortcuts?.onSeekByMs?.invoke(-10_000L)
-                            true
-                        }
-                        Key.DirectionRight -> {
-                            shortcuts?.onSeekByMs?.invoke(10_000L)
-                            true
-                        }
-                        Key.DirectionUp -> {
-                            shortcuts?.onAdjustVolume?.invoke(0.05f)
-                            true
-                        }
-                        Key.DirectionDown -> {
-                            shortcuts?.onAdjustVolume?.invoke(-0.05f)
-                            true
-                        }
-                        Key.M -> {
-                            shortcuts?.onToggleMute?.invoke()
-                            true
-                        }
-                        Key.F -> {
+        ) {
+            LaunchedEffect(window) {
+                windowRef = window
+                window.minimumSize = Dimension(960, 620)
+            }
+
+            DisposableEffect(window) {
+                val dispatcher = KeyEventDispatcher { e ->
+                    if (e.id != AwtKeyEvent.KEY_PRESSED) return@KeyEventDispatcher false
+                    val kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+                    if (kfm.activeWindow !== window) return@KeyEventDispatcher false
+
+                    val isPlayerActive = stack.lastOrNull() is DesktopScreen.Player
+                    val focusInText = kfm.focusOwner is JTextComponent
+
+                    when (e.keyCode) {
+                        AwtKeyEvent.VK_F11 -> {
                             toggleFullscreen()
                             true
                         }
-                        Key.R -> {
-                            shortcuts?.onReconnect?.invoke()
-                            true
-                        }
-                        else -> false
-                    }
-                } else if (event.type == KeyEventType.KeyUp) {
-                    when (event.key) {
-                        Key.F11 -> {
-                            toggleFullscreen()
-                            true
-                        }
-                        Key.Escape -> {
-                            if (windowState.placement == WindowPlacement.Fullscreen) {
-                                windowState.placement = WindowPlacement.Floating
+                        AwtKeyEvent.VK_ESCAPE -> {
+                            if (isFullscreen) {
+                                setFullscreen(false)
+                                true
+                            } else if (popBack()) {
                                 true
                             } else {
-                                popBack()
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_SPACE -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onTogglePlayPause?.invoke()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_LEFT -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onSeekByMs?.invoke(-10_000L)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_RIGHT -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onSeekByMs?.invoke(10_000L)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_UP -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onAdjustVolume?.invoke(0.05f)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_DOWN -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onAdjustVolume?.invoke(-0.05f)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_M -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onToggleMute?.invoke()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_F -> {
+                            if (isPlayerActive && !focusInText) {
+                                toggleFullscreen()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AwtKeyEvent.VK_R -> {
+                            if (isPlayerActive && !focusInText) {
+                                ActiveDesktopPlayerBridge.shortcuts?.onReconnect?.invoke()
+                                true
+                            } else {
+                                false
                             }
                         }
                         else -> false
                     }
-                } else {
-                    false
                 }
-            }
-        ) {
-            LaunchedEffect(window) {
-                window.minimumSize = Dimension(960, 620)
+                val kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+                kfm.addKeyEventDispatcher(dispatcher)
+                onDispose {
+                    kfm.removeKeyEventDispatcher(dispatcher)
+                }
             }
             CompositionLocalProvider(LocalAppState provides appState) {
                 MiTVTheme {
@@ -247,9 +307,14 @@ fun main() {
                             subtitle = current.subtitle,
                             streamType = current.streamType,
                             resumeKey = current.resumeKey,
-                            isFullscreen = windowState.placement == WindowPlacement.Fullscreen,
+                            isFullscreen = isFullscreen,
                             onToggleFullscreen = { toggleFullscreen() },
-                            onClose = { popBack() }
+                            onClose = {
+                                if (isFullscreen) {
+                                    setFullscreen(false)
+                                }
+                                popBack()
+                            }
                         )
                     }
                 }

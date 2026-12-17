@@ -44,11 +44,13 @@ import com.minuevaapp.tv.data.Category
 import com.minuevaapp.tv.data.XtreamRepository
 import com.minuevaapp.tv.player.PlayerActivity
 import com.minuevaapp.tv.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val ALL = "__all"
 private const val RECENT = "__recent"
@@ -62,6 +64,14 @@ private data class CatalogItem(
     val image: String?,
     val categoryId: String?,
     val extra: String?,
+)
+
+@Immutable
+private data class CatalogIndex(
+    val categories: List<Category>,
+    val allItems: List<CatalogItem>,
+    val itemsById: Map<String, CatalogItem>,
+    val itemsByCategory: Map<String, List<CatalogItem>>,
 )
 
 @Composable
@@ -146,16 +156,34 @@ fun CatalogScreen(
     val scope = rememberCoroutineScope()
 
     val state = rememberLoad(type, repo, refreshVersion) {
-        when (type) {
-            "live" -> repo.live().let { (c, s) ->
-                c to s.map { CatalogItem(it.streamId, it.name, it.icon, it.categoryId, it.tvArchive) }
+        withContext(Dispatchers.Default) {
+            val (cats, rawItems) = when (type) {
+                "live" -> repo.live().let { (c, s) ->
+                    c to s.map { CatalogItem(it.streamId, it.name, it.icon, it.categoryId, it.tvArchive) }
+                }
+                "movie" -> repo.vod().let { (c, s) ->
+                    c to s.map { CatalogItem(it.streamId, it.name, it.icon, it.categoryId, it.rating) }
+                }
+                else -> repo.series().let { (c, s) ->
+                    c to s.map { CatalogItem(it.seriesId, it.name, it.cover, it.categoryId, it.rating) }
+                }
             }
-            "movie" -> repo.vod().let { (c, s) ->
-                c to s.map { CatalogItem(it.streamId, it.name, it.icon, it.categoryId, it.rating) }
+            val dedupItems = rawItems.distinctBy { it.id }
+            val byId = HashMap<String, CatalogItem>(dedupItems.size * 4 / 3 + 1)
+            val byCategory = HashMap<String, MutableList<CatalogItem>>(cats.size + 4)
+            for (item in dedupItems) {
+                byId[item.id] = item
+                val catKey = item.categoryId
+                if (!catKey.isNullOrEmpty()) {
+                    byCategory.getOrPut(catKey) { ArrayList() }.add(item)
+                }
             }
-            else -> repo.series().let { (c, s) ->
-                c to s.map { CatalogItem(it.seriesId, it.name, it.cover, it.categoryId, it.rating) }
-            }
+            CatalogIndex(
+                categories = cats,
+                allItems = dedupItems,
+                itemsById = byId,
+                itemsByCategory = byCategory,
+            )
         }
     }
     var selected by remember(type) { mutableStateOf(app.store.getSelectedCategory(type)) }
@@ -173,7 +201,6 @@ fun CatalogScreen(
     var favs by remember(type) { mutableStateOf(app.store.favorites(type)) }
     var recentRefresh by remember { mutableIntStateOf(0) }
     val storeRecentVersion by app.store.recentUpdates.collectAsState()
-    val progressMap by app.store.playbackProgressFlow.collectAsState()
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -215,7 +242,8 @@ fun CatalogScreen(
             }
         }
     ) { pad ->
-        LoadContent(state) { (categories, items) ->
+        LoadContent(state) { index ->
+            val categories = index.categories
             val cats = remember(categories) {
                 listOf(
                     Category(ALL, "Todas"),
@@ -232,26 +260,36 @@ fun CatalogScreen(
             }
 
             val recentIds = remember(recentRefresh, storeRecentVersion, type) { app.store.getRecentlyViewed(type) }
-            val recentItems = remember(items, recentIds) {
+            val recentItems = remember(index, recentIds) {
                 if (recentIds.isEmpty()) emptyList()
-                else {
-                    val map = items.associateBy { it.id }
-                    recentIds.mapNotNull { map[it] }
-                }
+                else recentIds.mapNotNull { index.itemsById[it] }
             }
-            val shown = remember(selected, items, favs, debouncedQuery, recentItems) {
+            val shown by produceState<List<CatalogItem>>(
+                initialValue = emptyList(),
+                index,
+                selected,
+                favs,
+                debouncedQuery,
+                recentItems,
+            ) {
                 val q = debouncedQuery.trim()
-                val baseList = when {
-                    selected == FAV -> items.filter { it.id in favs }
-                    selected == RECENT -> recentItems
-                    q.isNotEmpty() -> items
-                    selected == ALL -> items
-                    else -> items.filter { it.categoryId == selected }
-                }
-                if (q.isEmpty()) {
-                    baseList
+                value = if (q.isEmpty() && selected != FAV) {
+                    when (selected) {
+                        RECENT -> recentItems
+                        ALL -> index.allItems
+                        else -> index.itemsByCategory[selected].orEmpty()
+                    }
                 } else {
-                    baseList.filter { it.name?.contains(q, ignoreCase = true) == true }
+                    withContext(Dispatchers.Default) {
+                        val baseList = when {
+                            selected == FAV -> index.allItems.filter { it.id in favs }
+                            selected == RECENT -> recentItems
+                            q.isNotEmpty() -> index.allItems
+                            selected == ALL -> index.allItems
+                            else -> index.itemsByCategory[selected].orEmpty()
+                        }
+                        if (q.isEmpty()) baseList else baseList.filter { it.name?.contains(q, ignoreCase = true) == true }
+                    }
                 }
             }
 
@@ -309,7 +347,7 @@ fun CatalogScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth().background(DarkSurface.copy(alpha = 0.45f))
                             ) {
-                                items(cats, key = { it.id }) { c ->
+                                items(cats, key = { it.id }, contentType = { "category_chip" }) { c ->
                                     val sel = c.id == selected
                                     val chipShape = RoundedCornerShape(10.dp)
                                     Box(
@@ -392,6 +430,7 @@ fun CatalogScreen(
                             }
                         } else {
                             key(type, selected) {
+                                val progressMap by app.store.playbackProgressFlow.collectAsState()
                                 val gridState = rememberLazyGridState(
                                     initialFirstVisibleItemIndex = savedScroll.first,
                                     initialFirstVisibleItemScrollOffset = savedScroll.second
@@ -412,7 +451,11 @@ fun CatalogScreen(
                                     verticalArrangement = Arrangement.spacedBy(if (isCompact) 10.dp else 14.dp),
                                 ) {
                                     if (selected == ALL && debouncedQuery.isEmpty() && recentItems.isNotEmpty()) {
-                                        item(span = { GridItemSpan(maxLineSpan) }, key = "header_recent_vod") {
+                                        item(
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            key = "header_recent_vod",
+                                            contentType = "recent_header",
+                                        ) {
                                             Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
                                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 6.dp)) {
                                                     Icon(Icons.Default.History, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
@@ -428,7 +471,11 @@ fun CatalogScreen(
                                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                                     contentPadding = PaddingValues(vertical = 4.dp),
                                                 ) {
-                                                    items(recentItems, key = { "rec_row_${it.id}" }) { item ->
+                                                    items(
+                                                        recentItems,
+                                                        key = { "rec_row_${it.id}" },
+                                                        contentType = { "recent_poster" },
+                                                    ) { item ->
                                                         val badge = item.extra?.takeIf { it.isNotBlank() && it != "0" }?.let { "★ $it" }
                                                         val itemProg = if (type == "movie") {
                                                             resolveMovieProgressFraction(progressMap, item.id)
@@ -452,7 +499,11 @@ fun CatalogScreen(
                                             }
                                         }
                                     }
-                                    items(shown, key = { it.id }) { item ->
+                                    items(
+                                        shown,
+                                        key = { it.id },
+                                        contentType = { "poster" },
+                                    ) { item ->
                                         val badge = item.extra?.takeIf { it.isNotBlank() && it != "0" }?.let { "★ $it" }
                                         val itemProg = if (type == "movie") {
                                             resolveMovieProgressFraction(progressMap, item.id)
@@ -489,7 +540,7 @@ fun CatalogScreen(
                                 .background(DarkSurface)
                                 .padding(vertical = 8.dp)
                         ) {
-                            items(cats, key = { it.id }) { c ->
+                            items(cats, key = { it.id }, contentType = { "category_row" }) { c ->
                                 val sel = c.id == selected
                                 val rowShape = RoundedCornerShape(10.dp)
                                 Row(
@@ -575,7 +626,7 @@ private fun LiveList(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (recentItems.isNotEmpty()) {
-                item(key = "header_recent_live") {
+                item(key = "header_recent_live", contentType = "recent_header") {
                     Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -589,7 +640,7 @@ private fun LiveList(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                         ) {
-                            items(recentItems, key = { "recent_live_${it.id}" }) { ch ->
+                            items(recentItems, key = { "recent_live_${it.id}" }, contentType = { "recent_channel" }) { ch ->
                                 RecentChannelChip(
                                     item = ch,
                                     onPlay = { onPlayRecent(ch) }
@@ -599,7 +650,7 @@ private fun LiveList(
                     }
                 }
             }
-            items(items, key = { it.id }) { item ->
+            items(items, key = { it.id }, contentType = { "live_channel" }) { item ->
                 val isSelected = focusedId == item.id
                 val isFav = item.id in favs
                 val rowShape = RoundedCornerShape(10.dp)
@@ -716,7 +767,7 @@ private fun LiveList(
                         )
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(list) { e ->
+                            items(list, contentType = { "epg_item" }) { e ->
                                 Column(
                                     Modifier
                                         .fillMaxWidth()

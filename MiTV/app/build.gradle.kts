@@ -7,11 +7,28 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// La clave de TMDB (opcional) se lee de local.properties: tmdb.apiKey=TU_CLAVE
+// Las claves opcionales se leen de variables de entorno o local.properties (sin exponer secretos en Git)
 val localProps = Properties().apply {
+    val repoRootLocalProps = rootProject.projectDir.parentFile?.resolve("local.properties")
+    if (repoRootLocalProps != null && repoRootLocalProps.exists()) {
+        repoRootLocalProps.inputStream().use { load(it) }
+    }
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
+
+fun resolveBuildProp(key: String): String {
+    val envVal = System.getenv(key)?.trim()
+    if (!envVal.isNullOrEmpty()) return envVal
+    return localProps.getProperty(key, "").trim()
+}
+
+fun escapeJavaLiteral(value: String): String =
+    value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
 
 android {
     namespace = "com.minuevaapp.tv"
@@ -23,7 +40,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
-        buildConfigField("String", "TMDB_API_KEY", "\"${localProps.getProperty("tmdb.apiKey", "")}\"")
+        buildConfigField("String", "TMDB_API_KEY", "\"${escapeJavaLiteral(localProps.getProperty("tmdb.apiKey", ""))}\"")
+        buildConfigField("String", "DEFAULT_IPTV_NAME", "\"${escapeJavaLiteral(resolveBuildProp("DEFAULT_IPTV_NAME"))}\"")
+        buildConfigField("String", "DEFAULT_IPTV_URL", "\"${escapeJavaLiteral(resolveBuildProp("DEFAULT_IPTV_URL"))}\"")
+        buildConfigField("String", "DEFAULT_IPTV_USER", "\"${escapeJavaLiteral(resolveBuildProp("DEFAULT_IPTV_USER"))}\"")
+        buildConfigField("String", "DEFAULT_IPTV_PASS", "\"${escapeJavaLiteral(resolveBuildProp("DEFAULT_IPTV_PASS"))}\"")
     }
 
     flavorDimensions += "device"

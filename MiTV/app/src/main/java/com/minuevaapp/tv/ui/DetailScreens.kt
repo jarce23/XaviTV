@@ -35,7 +35,9 @@ import androidx.compose.ui.unit.dp
 import com.minuevaapp.tv.MiTVApp
 import com.minuevaapp.tv.player.PlayerActivity
 import com.minuevaapp.tv.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /** Ficha de película (MovieInfoActivity) responsive para móvil vertical y TV panorámico. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -124,6 +126,23 @@ fun MovieDetailScreen(id: String, onBack: () -> Unit) {
                             targetWidthPx = 320,
                             targetHeightPx = 480,
                         )
+                        if (movieProgress?.isCompleted == true) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                                    .background(BetisGreenDark.copy(alpha = 0.92f), RoundedCornerShape(6.dp))
+                                    .border(1.dp, GoldLight, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = "✓ Visto",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = GoldLight,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
                         if (movieFraction > 0.01f) {
                             Box(
                                 Modifier
@@ -399,7 +418,7 @@ fun SeriesDetailScreen(id: String, onBack: () -> Unit) {
                     }
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(episodes, key = { it.id }) { ep ->
+                        items(episodes, key = { it.id }, contentType = { "episode_row" }) { ep ->
                             val epShape = RoundedCornerShape(10.dp)
                             val epProgress = resolveEpisodeProgressFraction(progressMap, id, ep.id)
                             Column(
@@ -444,19 +463,20 @@ fun SeriesDetailScreen(id: String, onBack: () -> Unit) {
                                             modifier = Modifier.fillMaxSize(),
                                             contentScale = ContentScale.Crop,
                                         )
-                                        if (epProgress > 0.01f) {
+                                        if (epProgress >= 0.95f) {
                                             Box(
                                                 Modifier
-                                                    .fillMaxWidth()
-                                                    .height(4.dp)
-                                                    .align(Alignment.BottomCenter)
-                                                    .background(Color.Black.copy(alpha = 0.68f))
+                                                    .align(Alignment.TopStart)
+                                                    .padding(4.dp)
+                                                    .background(BetisGreenDark.copy(alpha = 0.92f), RoundedCornerShape(5.dp))
+                                                    .border(0.8.dp, GoldLight, RoundedCornerShape(5.dp))
+                                                    .padding(horizontal = 5.dp, vertical = 2.dp)
                                             ) {
-                                                Box(
-                                                    Modifier
-                                                        .fillMaxWidth(epProgress.coerceIn(0f, 1f))
-                                                        .fillMaxHeight()
-                                                        .background(GoldLight)
+                                                Text(
+                                                    text = "✓ Visto",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = GoldLight,
+                                                    fontWeight = FontWeight.Bold,
                                                 )
                                             }
                                         }
@@ -547,24 +567,35 @@ fun SearchScreen(onMovie: (String) -> Unit, onSeries: (String) -> Unit, onBack: 
             )
             Spacer(Modifier.height(14.dp))
             LoadContent(data) { (lives, movies, series) ->
-                val q = debouncedQuery.trim().lowercase()
-                val results = remember(q, lives, movies, series) {
-                    if (q.length < 2) {
+                val q = debouncedQuery.trim()
+                val results by produceState(
+                    initialValue = emptyList<Triple<String, String?, String?>>(),
+                    q,
+                    lives,
+                    movies,
+                    series,
+                ) {
+                    value = if (q.length < 2) {
                         emptyList()
                     } else {
-                        val liveHits = lives.asSequence()
-                            .filter { it.name?.lowercase()?.contains(q) == true }
-                            .take(60)
-                            .map { Triple("l" + it.streamId, it.name, it.icon) }
-                        val movieHits = movies.asSequence()
-                            .filter { it.name?.lowercase()?.contains(q) == true }
-                            .take(100)
-                            .map { Triple("m" + it.streamId, it.name, it.icon) }
-                        val seriesHits = series.asSequence()
-                            .filter { it.name?.lowercase()?.contains(q) == true }
-                            .take(100)
-                            .map { Triple("s" + it.seriesId, it.name, it.cover) }
-                        (liveHits + movieHits + seriesHits).toList()
+                        withContext(Dispatchers.Default) {
+                            val liveHits = lives.asSequence()
+                                .filter { it.name?.contains(q, ignoreCase = true) == true }
+                                .distinctBy { it.streamId }
+                                .take(60)
+                                .map { Triple("l" + it.streamId, it.name, it.icon) }
+                            val movieHits = movies.asSequence()
+                                .filter { it.name?.contains(q, ignoreCase = true) == true }
+                                .distinctBy { it.streamId }
+                                .take(100)
+                                .map { Triple("m" + it.streamId, it.name, it.icon) }
+                            val seriesHits = series.asSequence()
+                                .filter { it.name?.contains(q, ignoreCase = true) == true }
+                                .distinctBy { it.seriesId }
+                                .take(100)
+                                .map { Triple("s" + it.seriesId, it.name, it.cover) }
+                            (liveHits + movieHits + seriesHits).toList()
+                        }
                     }
                 }
                 if (q.length >= 2 && results.isEmpty()) {
@@ -577,7 +608,7 @@ fun SearchScreen(onMovie: (String) -> Unit, onSeries: (String) -> Unit, onBack: 
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        items(results, key = { it.first }) { (key, name, img) ->
+                        items(results, key = { it.first }, contentType = { "search_poster" }) { (key, name, img) ->
                             val id = key.drop(1)
                             val typeTag = when (key[0]) {
                                 'l' -> "En directo"

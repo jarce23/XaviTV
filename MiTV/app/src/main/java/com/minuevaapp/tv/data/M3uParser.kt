@@ -127,17 +127,37 @@ object M3uParser {
                     throw IllegalStateException("No se pudo descargar la lista M3U (HTTP ${response.code})")
                 }
                 val body = response.body ?: throw IllegalStateException("La lista M3U está vacía")
-                val rawText = body.string()
-                if (rawText.isBlank()) {
-                    throw IllegalStateException("La lista M3U descargada está vacía")
-                }
-                val catalog = BufferedReader(StringReader(rawText), READ_BUFFER_SIZE).use { reader ->
-                    parseReader(reader)
-                }
                 if (cacheFile != null) {
-                    writeCacheAtomically(cacheFile, rawText)
+                    val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+                    body.byteStream().use { input ->
+                        tmp.outputStream().use { output ->
+                            input.copyTo(output, bufferSize = READ_BUFFER_SIZE)
+                        }
+                    }
+                    if (tmp.length() == 0L) {
+                        tmp.delete()
+                        throw IllegalStateException("La lista M3U descargada está vacía")
+                    }
+                    val catalog = BufferedReader(
+                        InputStreamReader(tmp.inputStream(), StandardCharsets.UTF_8),
+                        READ_BUFFER_SIZE
+                    ).use { reader ->
+                        parseReader(reader)
+                    }
+                    if (!tmp.renameTo(cacheFile)) {
+                        tmp.copyTo(cacheFile, overwrite = true)
+                        tmp.delete()
+                    }
+                    catalog
+                } else {
+                    val rawText = body.string()
+                    if (rawText.isBlank()) {
+                        throw IllegalStateException("La lista M3U descargada está vacía")
+                    }
+                    BufferedReader(StringReader(rawText), READ_BUFFER_SIZE).use { reader ->
+                        parseReader(reader)
+                    }
                 }
-                catalog
             }
         } catch (netEx: Throwable) {
             // 3. Fallback offline automático al último respaldo guardado en disco

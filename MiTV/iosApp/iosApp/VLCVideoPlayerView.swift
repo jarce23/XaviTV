@@ -20,6 +20,7 @@ public class VLCPlayerHostView: UIView {
     // Instancia persistente del reproductor LibVLC (MobileVLCKit)
     private var vlcMediaPlayer: AnyObject? = nil
     private var vlcMedia: AnyObject? = nil
+    private static let teardownQueue = DispatchQueue(label: "com.xavitv.vlc.teardown", qos: .utility)
 
     // Fallback secundario con AVPlayer en caso de que MobileVLCKit no esté disponible
     private var avPlayer: AVPlayer? = nil
@@ -29,6 +30,11 @@ public class VLCPlayerHostView: UIView {
     private var pendingResumeSeconds: Double? = nil
     private var _isLiveStream: Bool = true
     private var wasPlayingBeforeInterruption: Bool = false
+    private var wasLiveBeforeBackground: Bool = false
+    private var playbackGeneration: Int = 0
+    private var lastStateCode: Int = 0
+    private var lastProgressTimestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var hasReceivedTimeUpdate: Bool = false
     private var activeAspectMode: String = "DEFAULT"
     private var lastAppliedFillSize: CGSize = .zero
 
@@ -85,11 +91,17 @@ public class VLCPlayerHostView: UIView {
         nc.addObserver(self, selector: #selector(handleWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleAudioSessionInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleAudioRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleMediaServicesReset), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
     }
 
     @objc private func handleDidEnterBackground() {
-        // En VOD pausamos limpiamente para ahorrar batería y evitar desincronización de frames al volver
-        if !_isLiveStream && getIsPlaying() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        if _isLiveStream {
+            if !_currentUrl.isEmpty && !currentHasError {
+                wasLiveBeforeBackground = true
+                stopStream()
+            }
+        } else if getIsPlaying() {
             wasPlayingBeforeInterruption = true
             pauseStream()
         }
@@ -97,9 +109,23 @@ public class VLCPlayerHostView: UIView {
 
     @objc private func handleWillEnterForeground() {
         configureAudioSession()
-        if wasPlayingBeforeInterruption {
+        if wasLiveBeforeBackground {
+            wasLiveBeforeBackground = false
+            let urlToResume = _currentUrl
+            if !urlToResume.isEmpty {
+                playStream(urlString: urlToResume, isLive: true)
+            }
+        } else if wasPlayingBeforeInterruption {
             wasPlayingBeforeInterruption = false
             resumeStream()
+        }
+    }
+
+    @objc private func handleMediaServicesReset() {
+        configureAudioSession()
+        if _isLiveStream && !_currentUrl.isEmpty {
+            let urlToResume = _currentUrl
+            recreateAndPlayStream(urlString: urlToResume, isLive: true)
         }
     }
 
@@ -179,7 +205,7 @@ public class VLCPlayerHostView: UIView {
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
             try session.setActive(true)
         } catch {
             print("[VLCPlayerHostView] Error configurando sesión de audio: \(error)")
@@ -213,10 +239,17 @@ public class VLCPlayerHostView: UIView {
                 return
             }
 
+            playbackGeneration &+= 1
             self._currentUrl = clean
             self._isLiveStream = isLive
             self.wasPlayingBeforeInterruption = false
+            self.wasLiveBeforeBackground = false
             self.currentHasError = false
+            self.lastStateCode = 1
+            self.hasReceivedTimeUpdate = false
+            self.lastProgressTimestamp = ProcessInfo.processInfo.systemUptime
+            UIApplication.shared.isIdleTimerDisabled = true
+            configureAudioSession()
 
             // 1. Prioridad: Motor nativo VLCKit
             if self.startVlcEngine(url: url, isLive: isLive) {
@@ -243,23 +276,70 @@ public class VLCPlayerHostView: UIView {
         playStream(urlString: String(raw), isLive: false)
     }
 
+    @objc(recreateAndPlayLiveUrl:)
+    public func recreateAndPlayLiveUrl(url: NSString?) {
+        guard let raw = url else { return }
+        recreateAndPlayStream(urlString: String(raw), isLive: true)
+    }
+
+    @objc(recreateAndPlayVodUrl:)
+    public func recreateAndPlayVodUrl(url: NSString?) {
+        guard let raw = url else { return }
+        recreateAndPlayStream(urlString: String(raw), isLive: false)
+    }
+
+    private func recreateAndPlayStream(urlString: String, isLive: Bool) {
+        executeOnMainThread { [weak self] in
+            guard let self = self else { return }
+            self.destroyEngine()
+            self.playStream(urlString: urlString, isLive: isLive)
+        }
+    }
+
+    @objc(getPlayerStateCode)
+    public func getPlayerStateCode() -> NSNumber {
+        return NSNumber(value: lastStateCode)
+    }
+
+    @objc(getSecondsSinceLastProgress)
+    public func getSecondsSinceLastProgress() -> NSNumber {
+        if !hasReceivedTimeUpdate {
+            return NSNumber(value: -1.0)
+        }
+        let elapsed = max(0.0, ProcessInfo.processInfo.systemUptime - lastProgressTimestamp)
+        return NSNumber(value: elapsed)
+    }
+
+    @objc(releaseResources)
+    public func releaseResources() {
+        executeOnMainThread { [weak self] in
+            self?.destroyEngine()
+        }
+    }
+
     private func getOrCreateMediaPlayer(isLive: Bool) -> NSObject? {
+        let cachingMs = isLive ? 2500 : 3500
         #if canImport(MobileVLCKit)
         if let existing = self.vlcMediaPlayer as? VLCMediaPlayer {
+            if existing.drawable == nil {
+                existing.drawable = videoSurface
+            }
+            if existing.delegate == nil {
+                existing.delegate = self
+            }
             return existing
         }
         let vlcOptions: [String] = [
-            "--network-caching=\(isLive ? 1500 : 2500)",
-            "--live-caching=1500",
-            "--clock-jitter=0",
-            "--clock-synchro=0",
-            "--codec=all",
-            "--no-spu",
-            "--drop-late-frames",
-            "--skip-frames",
-            "--rtsp-tcp",
+            "--network-caching=\(cachingMs)",
+            "--live-caching=\(cachingMs)",
+            "--file-caching=3000",
             "--http-reconnect",
-            ":no-http-forward-cookies"
+            "--http-continuous",
+            "--http-user-agent=VLC/3.0.20 LibVLC/3.0.20",
+            "--rtsp-tcp",
+            "--no-sub-autodetect-file",
+            "--avcodec-fast",
+            "--no-spu"
         ]
         let player = VLCMediaPlayer(options: vlcOptions)
         player.drawable = videoSurface
@@ -274,17 +354,16 @@ public class VLCPlayerHostView: UIView {
             return nil
         }
         let vlcOptions: NSArray = [
-            "--network-caching=\(isLive ? 1500 : 2500)",
-            "--live-caching=1500",
-            "--clock-jitter=0",
-            "--clock-synchro=0",
-            "--codec=all",
-            "--no-spu",
-            "--drop-late-frames",
-            "--skip-frames",
-            "--rtsp-tcp",
+            "--network-caching=\(cachingMs)",
+            "--live-caching=\(cachingMs)",
+            "--file-caching=3000",
             "--http-reconnect",
-            ":no-http-forward-cookies"
+            "--http-continuous",
+            "--http-user-agent=VLC/3.0.20 LibVLC/3.0.20",
+            "--rtsp-tcp",
+            "--no-sub-autodetect-file",
+            "--avcodec-fast",
+            "--no-spu"
         ]
         let player: NSObject
         let initWithOptionsSel = NSSelectorFromString("initWithOptions:")
@@ -324,6 +403,7 @@ public class VLCPlayerHostView: UIView {
     }
 
     private func startVlcEngine(url: URL, isLive: Bool) -> Bool {
+        let cachingMs = isLive ? 2500 : 3500
         #if canImport(MobileVLCKit)
         guard let player = getOrCreateMediaPlayer(isLive: isLive) as? VLCMediaPlayer else {
             return false
@@ -331,11 +411,12 @@ public class VLCPlayerHostView: UIView {
         player.stop()
         let media = VLCMedia(url: url)
         media.addOptions([
-            "network-caching": isLive ? 1500 : 2500,
-            "live-caching": 1500,
-            "clock-jitter": 0,
-            "clock-synchro": 0,
-            ":no-http-forward-cookies": ""
+            "network-caching": cachingMs,
+            "live-caching": cachingMs,
+            "file-caching": 3000,
+            "http-reconnect": true,
+            "http-continuous": true,
+            "http-user-agent": "VLC/3.0.20 LibVLC/3.0.20"
         ])
         player.media = media
         player.play()
@@ -364,11 +445,12 @@ public class VLCPlayerHostView: UIView {
         let addOptionsSel = NSSelectorFromString("addOptions:")
         if media.responds(to: addOptionsSel) {
             let optionsDict: NSDictionary = [
-                "network-caching": isLive ? 1500 : 2500,
-                "live-caching": 1500,
-                "clock-jitter": 0,
-                "clock-synchro": 0,
-                ":no-http-forward-cookies": ""
+                "network-caching": cachingMs,
+                "live-caching": cachingMs,
+                "file-caching": 3000,
+                "http-reconnect": true,
+                "http-continuous": true,
+                "http-user-agent": "VLC/3.0.20 LibVLC/3.0.20"
             ]
             typealias AddOptionsIMP = @convention(c) (AnyObject, Selector, NSDictionary) -> Void
             let addOptImp = media.method(for: addOptionsSel)
@@ -485,7 +567,10 @@ public class VLCPlayerHostView: UIView {
     public func stopStream() {
         executeOnMainThread { [weak self] in
             guard let self = self else { return }
+            self.playbackGeneration &+= 1
             self.pendingResumeSeconds = nil
+            self.lastStateCode = 0
+            UIApplication.shared.isIdleTimerDisabled = false
             #if canImport(MobileVLCKit)
             if let player = self.vlcMediaPlayer as? VLCMediaPlayer {
                 player.stop()
@@ -842,11 +927,26 @@ public class VLCPlayerHostView: UIView {
         return false
     }
 
+    @objc public func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        hasReceivedTimeUpdate = true
+        lastProgressTimestamp = ProcessInfo.processInfo.systemUptime
+    }
+
     @objc public func mediaPlayerStateChanged(_ aNotification: Notification) {
         var stateRaw: Int = -1
         #if canImport(MobileVLCKit)
         if let player = vlcMediaPlayer as? VLCMediaPlayer {
-            stateRaw = player.state.rawValue
+            switch player.state {
+            case .stopped: stateRaw = 0
+            case .opening: stateRaw = 1
+            case .buffering: stateRaw = 2
+            case .ended: stateRaw = 3
+            case .error: stateRaw = 4
+            case .playing: stateRaw = 5
+            case .paused: stateRaw = 6
+            case .esAdded: stateRaw = 5
+            @unknown default: stateRaw = -1
+            }
         }
         #endif
         if stateRaw == -1, let playerObj = vlcMediaPlayer as? NSObject {
@@ -859,17 +959,23 @@ public class VLCPlayerHostView: UIView {
             }
         }
 
+        let capturedGen = playbackGeneration
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.vlcMediaPlayer != nil else { return }
+            guard let self = self,
+                  self.vlcMediaPlayer != nil,
+                  self.playbackGeneration == capturedGen else { return }
+            self.lastStateCode = stateRaw
             // VLCMediaPlayerState: 0=Stopped, 1=Opening, 2=Buffering, 3=Ended, 4=Error, 5=Playing, 6=Paused
             switch stateRaw {
             case 1:
                 self._statusMsg = "VLCKit • Conectando al stream..."
                 self.currentHasError = false
             case 2:
-                self._statusMsg = "VLCKit • Búfer de baja latencia..."
+                self._statusMsg = "VLCKit • Búfer de red..."
                 self.currentHasError = false
             case 5:
+                self.lastProgressTimestamp = ProcessInfo.processInfo.systemUptime
+                UIApplication.shared.isIdleTimerDisabled = true
                 let format = self._currentUrl.lowercased().contains(".ts") ? "MPEG-TS (.ts)" : "HLS (.m3u8)"
                 self._statusMsg = "VLCKit • En directo (\(format))"
                 self.currentHasError = false
@@ -880,7 +986,9 @@ public class VLCPlayerHostView: UIView {
                 }
             case 6:
                 self._statusMsg = "VLCKit • En pausa"
+                UIApplication.shared.isIdleTimerDisabled = false
             case 3:
+                UIApplication.shared.isIdleTimerDisabled = false
                 if self._isLiveStream {
                     self._statusMsg = "Corte de emisión en directo · Reconectando..."
                     self.currentHasError = true
@@ -888,9 +996,11 @@ public class VLCPlayerHostView: UIView {
                     self._statusMsg = "VLCKit • Finalizado"
                 }
             case 4:
+                UIApplication.shared.isIdleTimerDisabled = false
                 self._statusMsg = "Error decodificando stream con VLCKit"
                 self.currentHasError = true
             case 0:
+                UIApplication.shared.isIdleTimerDisabled = false
                 self._statusMsg = "VLCKit • Detenido"
             default:
                 break
@@ -899,22 +1009,30 @@ public class VLCPlayerHostView: UIView {
     }
 
     private func destroyEngine() {
+        playbackGeneration &+= 1
         pendingResumeSeconds = nil
         wasPlayingBeforeInterruption = false
+        wasLiveBeforeBackground = false
+        lastStateCode = 0
+        UIApplication.shared.isIdleTimerDisabled = false
         #if canImport(MobileVLCKit)
-        if let player = vlcMediaPlayer as? VLCMediaPlayer {
-            player.delegate = nil
-            player.drawable = nil
-            player.videoAspectRatio = nil
-            player.videoCropGeometry = nil
-            player.stop()
+        if let oldPlayer = vlcMediaPlayer as? VLCMediaPlayer {
+            let oldMedia = vlcMedia
+            oldPlayer.delegate = nil
+            oldPlayer.drawable = nil
+            oldPlayer.videoAspectRatio = nil
+            oldPlayer.videoCropGeometry = nil
             self.vlcMediaPlayer = nil
             self.vlcMedia = nil
-            freeAspectCStrings()
-            return
+            Self.teardownQueue.async {
+                oldPlayer.stop()
+                oldPlayer.media = nil
+                _ = oldMedia
+            }
         }
-        #endif
+        #else
         if let playerObj = vlcMediaPlayer as? NSObject {
+            let oldMedia = vlcMedia
             let setDelegateSel = NSSelectorFromString("setDelegate:")
             if playerObj.responds(to: setDelegateSel) {
                 typealias SetDelegateIMP = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
@@ -929,16 +1047,27 @@ public class VLCPlayerHostView: UIView {
                 let fn = unsafeBitCast(imp, to: SetDrawableIMP.self)
                 fn(playerObj, setDrawableSel, nil)
             }
-            let sel = NSSelectorFromString("stop")
-            if playerObj.responds(to: sel) {
-                typealias VoidIMP = @convention(c) (AnyObject, Selector) -> Void
-                let imp = playerObj.method(for: sel)
-                let fn = unsafeBitCast(imp, to: VoidIMP.self)
-                fn(playerObj, sel)
-            }
             self.vlcMediaPlayer = nil
             self.vlcMedia = nil
+            Self.teardownQueue.async {
+                let sel = NSSelectorFromString("stop")
+                if playerObj.responds(to: sel) {
+                    typealias VoidIMP = @convention(c) (AnyObject, Selector) -> Void
+                    let imp = playerObj.method(for: sel)
+                    let fn = unsafeBitCast(imp, to: VoidIMP.self)
+                    fn(playerObj, sel)
+                }
+                _ = oldMedia
+            }
         }
+        #endif
+        if let av = avPlayer {
+            av.pause()
+            av.replaceCurrentItem(with: nil)
+            self.avPlayer = nil
+        }
+        avPlayerLayer?.removeFromSuperlayer()
+        avPlayerLayer = nil
         freeAspectCStrings()
     }
 
@@ -946,13 +1075,27 @@ public class VLCPlayerHostView: UIView {
         super.willMove(toSuperview: newSuperview)
         if newSuperview == nil {
             destroyEngine()
-            stopStream()
         }
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        destroyEngine()
+        let oldPlayer = vlcMediaPlayer
+        let oldMedia = vlcMedia
+        vlcMediaPlayer = nil
+        vlcMedia = nil
+        freeAspectCStrings()
+        #if canImport(MobileVLCKit)
+        if let p = oldPlayer as? VLCMediaPlayer {
+            p.delegate = nil
+            p.drawable = nil
+            Self.teardownQueue.async {
+                p.stop()
+                p.media = nil
+                _ = oldMedia
+            }
+        }
+        #endif
     }
 }
 

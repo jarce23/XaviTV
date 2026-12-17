@@ -37,12 +37,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.minuevaapp.tv.data.*
 import com.minuevaapp.tv.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.awt.Cursor
 import java.text.SimpleDateFormat
 import java.util.*
@@ -595,9 +597,7 @@ fun PlaylistsScreen(onConnected: () -> Unit) {
                     Button(
                         onClick = {
                             val newPlaylist = if (selectedType == Playlist.TYPE_XTREAM) {
-                                val normalizedHost = host.trim().let {
-                                    if (!it.startsWith("http://", true) && !it.startsWith("https://", true)) "http://$it" else it
-                                }.trimEnd('/')
+                                val normalizedHost = normalizeXtreamServerUrl(host)
                                 Playlist(
                                     name = name.trim().ifBlank { "Servidor Xtream" },
                                     serverUrl = normalizedHost,
@@ -1041,24 +1041,36 @@ fun CatalogScreen(
         runCatching {
             when (kind) {
                 CatalogKind.LIVE -> {
-                    val (cats, items) = repo.live(forceRefresh = reloadTrigger > 0)
+                    val (cats, items) = withContext(Dispatchers.Default) {
+                        val (rawCats, rawItems) = repo.live(forceRefresh = reloadTrigger > 0)
+                        rawCats to rawItems.distinctBy { it.streamId }
+                    }
                     categories = listOf(allCat, recentCat) + cats
                     liveItems = items
                 }
                 CatalogKind.MOVIES -> {
-                    val (cats, items) = repo.vod(forceRefresh = reloadTrigger > 0)
+                    val (cats, items) = withContext(Dispatchers.Default) {
+                        val (rawCats, rawItems) = repo.vod(forceRefresh = reloadTrigger > 0)
+                        rawCats to rawItems.distinctBy { it.streamId }
+                    }
                     categories = listOf(allCat, recentCat) + cats
                     movieItems = items
                 }
                 CatalogKind.SERIES -> {
-                    val (cats, items) = repo.series(forceRefresh = reloadTrigger > 0)
+                    val (cats, items) = withContext(Dispatchers.Default) {
+                        val (rawCats, rawItems) = repo.series(forceRefresh = reloadTrigger > 0)
+                        rawCats to rawItems.distinctBy { it.seriesId }
+                    }
                     categories = listOf(allCat, recentCat) + cats
                     seriesItems = items
                 }
                 CatalogKind.FAVORITES -> {
-                    val (_, l) = runCatching { repo.live() }.getOrDefault(emptyList<Category>() to emptyList())
-                    val (_, v) = runCatching { repo.vod() }.getOrDefault(emptyList<Category>() to emptyList())
-                    val (_, s) = runCatching { repo.series() }.getOrDefault(emptyList<Category>() to emptyList())
+                    val (l, v, s) = withContext(Dispatchers.Default) {
+                        val l = runCatching { repo.live().second.distinctBy { it.streamId } }.getOrDefault(emptyList())
+                        val v = runCatching { repo.vod().second.distinctBy { it.streamId } }.getOrDefault(emptyList())
+                        val s = runCatching { repo.series().second.distinctBy { it.seriesId } }.getOrDefault(emptyList())
+                        Triple(l, v, s)
+                    }
                     liveItems = l
                     movieItems = v
                     seriesItems = s
@@ -1099,34 +1111,58 @@ fun CatalogScreen(
         recentIds.mapNotNull { map[it] }
     }
 
-    val filteredLiveItems = remember(liveItems, selectedCategory, debouncedQuery, recentLiveItems) {
-        val byCat = when (selectedCategory) {
-            "ALL" -> liveItems
-            "RECENT" -> recentLiveItems
-            else -> liveItems.filter { it.categoryId == selectedCategory }
+    val filteredLiveItems by produceState(
+        initialValue = emptyList<LiveStream>(),
+        liveItems,
+        selectedCategory,
+        debouncedQuery,
+        recentLiveItems
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val byCat = when (selectedCategory) {
+                "ALL" -> liveItems
+                "RECENT" -> recentLiveItems
+                else -> liveItems.filter { it.categoryId == selectedCategory }
+            }
+            val q = debouncedQuery.trim()
+            if (q.isEmpty()) byCat else byCat.filter { it.name?.contains(q, ignoreCase = true) == true }
         }
-        val q = debouncedQuery.trim()
-        if (q.isEmpty()) byCat else byCat.filter { it.name?.contains(q, ignoreCase = true) == true }
     }
 
-    val filteredMovieItems = remember(movieItems, selectedCategory, debouncedQuery, recentMovieItems) {
-        val byCat = when (selectedCategory) {
-            "ALL" -> movieItems
-            "RECENT" -> recentMovieItems
-            else -> movieItems.filter { it.categoryId == selectedCategory }
+    val filteredMovieItems by produceState(
+        initialValue = emptyList<VodStream>(),
+        movieItems,
+        selectedCategory,
+        debouncedQuery,
+        recentMovieItems
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val byCat = when (selectedCategory) {
+                "ALL" -> movieItems
+                "RECENT" -> recentMovieItems
+                else -> movieItems.filter { it.categoryId == selectedCategory }
+            }
+            val q = debouncedQuery.trim()
+            if (q.isEmpty()) byCat else byCat.filter { it.name?.contains(q, ignoreCase = true) == true }
         }
-        val q = debouncedQuery.trim()
-        if (q.isEmpty()) byCat else byCat.filter { it.name?.contains(q, ignoreCase = true) == true }
     }
 
-    val filteredSeriesItems = remember(seriesItems, selectedCategory, debouncedQuery, recentSeriesItems) {
-        val byCat = when (selectedCategory) {
-            "ALL" -> seriesItems
-            "RECENT" -> recentSeriesItems
-            else -> seriesItems.filter { it.categoryId == selectedCategory }
+    val filteredSeriesItems by produceState(
+        initialValue = emptyList<Series>(),
+        seriesItems,
+        selectedCategory,
+        debouncedQuery,
+        recentSeriesItems
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val byCat = when (selectedCategory) {
+                "ALL" -> seriesItems
+                "RECENT" -> recentSeriesItems
+                else -> seriesItems.filter { it.categoryId == selectedCategory }
+            }
+            val q = debouncedQuery.trim()
+            if (q.isEmpty()) byCat else byCat.filter { it.name?.contains(q, ignoreCase = true) == true }
         }
-        val q = debouncedQuery.trim()
-        if (q.isEmpty()) byCat else byCat.filter { it.name?.contains(q, ignoreCase = true) == true }
     }
 
     val title = when (kind) {
@@ -1205,7 +1241,7 @@ fun CatalogScreen(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(categories, key = { it.id }) { cat ->
+                        items(categories, key = { it.id }, contentType = { "category_row" }) { cat ->
                             val selected = cat.id == selectedCategory
                             Row(
                                 Modifier
@@ -1379,7 +1415,8 @@ fun CatalogScreen(
                                         }
                                         items(
                                             filteredMovieItems,
-                                            key = { it.streamId }
+                                            key = { it.streamId },
+                                            contentType = { "poster_movie" }
                                         ) { m ->
                                             val movProg = resolveDesktopMovieProgressFraction(progressMap, m.streamId)
                                             PosterCard(
@@ -1468,7 +1505,8 @@ fun CatalogScreen(
                                         }
                                         items(
                                             filteredSeriesItems,
-                                            key = { it.seriesId }
+                                            key = { it.seriesId },
+                                            contentType = { "poster_series" }
                                         ) { s ->
                                             val serProg = resolveDesktopSeriesProgressFraction(progressMap, s.seriesId)
                                             PosterCard(
@@ -1671,7 +1709,7 @@ private fun LiveChannelsView(
                     }
                 }
             }
-            items(channels, key = { it.streamId }) { ch ->
+            items(channels, key = { it.streamId }, contentType = { "live_channel" }) { ch ->
                 val isSel = selected?.streamId == ch.streamId
                 val isFav = favLiveIds.contains(ch.streamId)
 
@@ -1931,10 +1969,8 @@ private fun FavoritesView(
                     Text("Películas (${favVod.size})", fontWeight = FontWeight.Bold, color = GoldChampagne)
                     Spacer(Modifier.height(10.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(favVod, key = { it.streamId }) { m ->
-                            val movProg = remember(m.streamId, progressMap) {
-                                store.getPlaybackProgress("vod:${m.streamId}")?.progressFraction ?: 0f
-                            }
+                        items(favVod, key = { it.streamId }, contentType = { "poster_movie" }) { m ->
+                            val movProg = resolveDesktopMovieProgressFraction(progressMap, m.streamId)
                             PosterCard(
                                 title = m.name,
                                 image = m.icon,
@@ -1952,10 +1988,8 @@ private fun FavoritesView(
                     Text("Series (${favSeries.size})", fontWeight = FontWeight.Bold, color = GoldChampagne)
                     Spacer(Modifier.height(10.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(favSeries, key = { it.seriesId }) { s ->
-                            val serProg = remember(s.seriesId, progressMap) {
-                                store.getPlaybackProgress("series_cover:${s.seriesId}")?.progressFraction ?: 0f
-                            }
+                        items(favSeries, key = { it.seriesId }, contentType = { "poster_series" }) { s ->
+                            val serProg = resolveDesktopSeriesProgressFraction(progressMap, s.seriesId)
                             PosterCard(
                                 title = s.name,
                                 image = s.cover,
@@ -2348,14 +2382,20 @@ fun SearchScreen(
     }
 
     val q = debouncedQuery.trim()
-    val liveMatches = remember(q, liveAll) {
-        if (q.length < 2) emptyList() else liveAll.filter { it.name?.contains(q, true) == true }.take(30)
+    val liveMatches by produceState(emptyList<LiveStream>(), q, liveAll) {
+        value = if (q.length < 2) emptyList() else withContext(Dispatchers.Default) {
+            liveAll.filter { it.name?.contains(q, true) == true }.distinctBy { it.streamId }.take(30)
+        }
     }
-    val vodMatches = remember(q, vodAll) {
-        if (q.length < 2) emptyList() else vodAll.filter { it.name?.contains(q, true) == true }.take(30)
+    val vodMatches by produceState(emptyList<VodStream>(), q, vodAll) {
+        value = if (q.length < 2) emptyList() else withContext(Dispatchers.Default) {
+            vodAll.filter { it.name?.contains(q, true) == true }.distinctBy { it.streamId }.take(30)
+        }
     }
-    val seriesMatches = remember(q, seriesAll) {
-        if (q.length < 2) emptyList() else seriesAll.filter { it.name?.contains(q, true) == true }.take(30)
+    val seriesMatches by produceState(emptyList<Series>(), q, seriesAll) {
+        value = if (q.length < 2) emptyList() else withContext(Dispatchers.Default) {
+            seriesAll.filter { it.name?.contains(q, true) == true }.distinctBy { it.seriesId }.take(30)
+        }
     }
 
     AppScaffold(title = "Búsqueda Global", onBack = onBack) { pad ->
@@ -2408,10 +2448,8 @@ fun SearchScreen(
                             )
                             Spacer(Modifier.height(8.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(vodMatches, key = { it.streamId }) { m ->
-                                    val movProg = remember(m.streamId, progressMap) {
-                                        store.getPlaybackProgress("vod:${m.streamId}")?.progressFraction ?: 0f
-                                    }
+                                items(vodMatches, key = { it.streamId }, contentType = { "poster_movie" }) { m ->
+                                    val movProg = resolveDesktopMovieProgressFraction(progressMap, m.streamId)
                                     PosterCard(
                                         title = m.name ?: "Película",
                                         image = m.icon,
@@ -2435,10 +2473,8 @@ fun SearchScreen(
                             )
                             Spacer(Modifier.height(8.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(seriesMatches, key = { it.seriesId }) { s ->
-                                    val serProg = remember(s.seriesId, progressMap) {
-                                        store.getPlaybackProgress("series_cover:${s.seriesId}")?.progressFraction ?: 0f
-                                    }
+                                items(seriesMatches, key = { it.seriesId }, contentType = { "poster_series" }) { s ->
+                                    val serProg = resolveDesktopSeriesProgressFraction(progressMap, s.seriesId)
                                     PosterCard(
                                         title = s.name ?: "Serie",
                                         image = s.cover,

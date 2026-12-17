@@ -1,9 +1,25 @@
 package com.minuevaapp.tv.shared.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
+/** Normaliza la URL base de un servidor Xtream Codes eliminando espacios y barras `/` finales. */
+fun normalizeXtreamServerUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val withScheme = if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        "http://$trimmed"
+    } else {
+        trimmed
+    }
+    return withScheme.trimEnd('/')
+}
+
+@Immutable
 @Serializable
 data class Playlist(
     val name: String,
@@ -21,6 +37,9 @@ data class Playlist(
 
     val effectiveM3uUrl: String
         get() = m3uUrl?.takeIf { it.isNotBlank() } ?: serverUrl
+
+    val normalizedServerUrl: String
+        get() = normalizeXtreamServerUrl(serverUrl)
 
     companion object {
         const val TYPE_XTREAM = "XTREAM"
@@ -53,10 +72,12 @@ data class PlaybackProgress(
 data class StoredAppState(
     var activeName: String? = null,
     var defaultTdtSeeded: Boolean = false,
+    var defaultXtreamSeeded: Boolean = false,
     var playlists: MutableList<Playlist> = mutableListOf(),
     var favorites: MutableMap<String, MutableSet<String>> = mutableMapOf(),
     var resumePositions: MutableMap<String, Long> = mutableMapOf(),
     var recentlyViewed: MutableMap<String, MutableList<String>> = mutableMapOf(),
+    var selectedCategories: MutableMap<String, String> = mutableMapOf(),
     var playbackProgress: MutableMap<String, PlaybackProgress> = mutableMapOf()
 )
 

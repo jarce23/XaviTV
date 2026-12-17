@@ -8,24 +8,29 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -35,6 +40,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -76,15 +82,32 @@ class PlayerActivity : Activity() {
     private lateinit var playerView: PlayerView
     private lateinit var topControlsBar: LinearLayout
     private lateinit var reloadButton: Button
+    private lateinit var statusOverlay: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var reconnectRunnable: Runnable? = null
-    private var bufferingWatchdogRunnable: Runnable? = null
+    private var liveWatchdogRunnable: Runnable? = null
     private var progressSaveRunnable: Runnable? = null
     private var reconnectAttempts = 0
+    private var isWaitingReconnect = false
+    private var hasFatalReconnectFailure = false
+    private var wasPausedByStop = false
+    private var wasPlayingBeforeStop = false
+
+    // Telemetría del watchdog para directos (detección de buffering colgado, congelación y tormenta de microcortes)
+    private var bufferingStartedAtMs = 0L
+    private var lastObservedPosMs = -1L
+    private var lastPosAdvancedAtMs = 0L
+    private var readyHealthySinceMs = 0L
+    private val rebufferTimestamps = ArrayDeque<Long>()
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val prefs by lazy { applicationContext.getSharedPreferences("resume", MODE_PRIVATE) }
     private val url by lazy { intent.getStringExtra(EXTRA_URL).orEmpty() }
+    private val candidateUrls by lazy { buildCandidateStreamUrls(url, isLive) }
+    private var candidateIndex = 0
     private val streamTitle by lazy { intent.getStringExtra(EXTRA_TITLE).orEmpty() }
     private val isLive by lazy { intent.getBooleanExtra(EXTRA_LIVE, false) }
     private val streamType by lazy { intent.getStringExtra(EXTRA_STREAM_TYPE) ?: if (isLive) "live" else "movie" }
@@ -105,6 +128,26 @@ class PlayerActivity : Activity() {
     private var forceSoftwareDecoder = BuildConfig.FORCE_SOFTWARE_DECODER
     private var useHlsFallback = false
 
+    private fun activeStreamUrl(): String =
+        candidateUrls.getOrElse(candidateIndex) { url.trim() }
+
+    private fun buildCandidateStreamUrls(originalUrl: String, live: Boolean): List<String> {
+        val clean = originalUrl.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (!live) return listOf(clean)
+        val result = mutableListOf(clean)
+        val lower = clean.substringBefore('?').lowercase()
+        val alt = when {
+            lower.endsWith(".ts") -> clean.replace(Regex("\\.ts(\\?.*)?$", RegexOption.IGNORE_CASE), ".m3u8$1")
+            lower.endsWith(".m3u8") -> clean.replace(Regex("\\.m3u8(\\?.*)?$", RegexOption.IGNORE_CASE), ".ts$1")
+            else -> null
+        }
+        if (!alt.isNullOrBlank() && alt !in result) {
+            result.add(alt)
+        }
+        return result
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (url.isBlank()) {
@@ -117,7 +160,7 @@ class PlayerActivity : Activity() {
             Coil.imageLoader(applicationContext).memoryCache?.clear()
         }
 
-        useHlsFallback = url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        useHlsFallback = activeStreamUrl().substringBefore('?').endsWith(".m3u8", ignoreCase = true)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveSystemBars()
@@ -153,7 +196,7 @@ class PlayerActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(padH, padV, padH, padV)
             background = createTranslucentGoldDrawable(focused = false, isPrimaryGold = false)
-            visibility = if (streamTitle.isBlank()) android.view.View.GONE else android.view.View.VISIBLE
+            visibility = if (streamTitle.isBlank()) View.GONE else View.VISIBLE
         }
 
         reloadButton = createOverlayButton(padH, padV).apply {
@@ -162,8 +205,22 @@ class PlayerActivity : Activity() {
             setOnClickListener {
                 val pos = if (isLive) 0L else (player?.currentPosition ?: 0L)
                 reconnectAttempts = 0
+                candidateIndex = 0
+                hasFatalReconnectFailure = false
+                isWaitingReconnect = false
+                hideStatusOverlay()
                 initPlayer(startPositionMs = pos)
             }
+        }
+
+        statusOverlay = TextView(this).apply {
+            setTextColor(0xFFE5C158.toInt())
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(padH, padV, padH, padV)
+            background = createTranslucentGoldDrawable(focused = false, isPrimaryGold = false)
+            visibility = View.GONE
         }
 
         topControlsBar = LinearLayout(this).apply {
@@ -195,7 +252,16 @@ class PlayerActivity : Activity() {
                 setMargins(margin, margin, margin, margin)
             }
         )
+        root.addView(
+            statusOverlay,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = margin + (54 * density).toInt()
+            }
+        )
         setContentView(root)
+
+        registerNetworkRecoveryCallback()
 
         val initialPosMs = if (isLive) {
             0L
@@ -208,6 +274,46 @@ class PlayerActivity : Activity() {
         }
         initPlayer(startPositionMs = initialPosMs)
         playerView.requestFocus()
+    }
+
+    private fun showStatusOverlay(message: String) {
+        statusOverlay.text = message
+        statusOverlay.visibility = View.VISIBLE
+    }
+
+    private fun hideStatusOverlay() {
+        statusOverlay.visibility = View.GONE
+    }
+
+    private fun registerNetworkRecoveryCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    mainHandler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        if (isLive && (isWaitingReconnect || hasFatalReconnectFailure)) {
+                            reconnectAttempts = 0
+                            hasFatalReconnectFailure = false
+                            isWaitingReconnect = false
+                            showStatusOverlay("↻ Red recuperada · Reconectando emisión…")
+                            initPlayer(0L)
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkRecoveryCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        connectivityManager = null
     }
 
     override fun onTrimMemory(level: Int) {
@@ -266,6 +372,18 @@ class PlayerActivity : Activity() {
     override fun onResume() {
         super.onResume()
         applyImmersiveSystemBars()
+        if (wasPausedByStop) {
+            wasPausedByStop = false
+            if (isLive) {
+                reconnectAttempts = 0
+                hasFatalReconnectFailure = false
+                initPlayer(0L)
+            } else if (wasPlayingBeforeStop) {
+                wasPlayingBeforeStop = false
+                player?.play()
+                startPeriodicProgressSaver()
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -286,6 +404,18 @@ class PlayerActivity : Activity() {
                     p.pause()
                     playerView.showController()
                     return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (!playerView.isControllerFullyVisible) {
+                        playerView.showController()
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (playerView.isControllerFullyVisible && !reloadButton.hasFocus() && currentFocus == null) {
+                        reloadButton.requestFocus()
+                        return true
+                    }
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                     if (!isLive && !playerView.isControllerFullyVisible) {
@@ -316,8 +446,8 @@ class PlayerActivity : Activity() {
     private fun cancelPendingCallbacks() {
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
-        bufferingWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-        bufferingWatchdogRunnable = null
+        liveWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        liveWatchdogRunnable = null
         progressSaveRunnable?.let { mainHandler.removeCallbacks(it) }
         progressSaveRunnable = null
     }
@@ -339,42 +469,96 @@ class PlayerActivity : Activity() {
         mainHandler.postDelayed(task, PERIODIC_PROGRESS_SAVE_MS)
     }
 
-    private fun armBufferingWatchdog() {
-        bufferingWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (!isLive) return
-        val watchdog = Runnable {
-            if (!isFinishing && !isDestroyed && player?.playbackState == Player.STATE_BUFFERING) {
-                scheduleReconnect(0L, "Stream bloqueado en buffering")
-            }
-        }
-        bufferingWatchdogRunnable = watchdog
-        mainHandler.postDelayed(watchdog, BUFFERING_STALL_TIMEOUT_MS)
+    private fun resetWatchdogTelemetry() {
+        val now = SystemClock.elapsedRealtime()
+        bufferingStartedAtMs = 0L
+        lastObservedPosMs = -1L
+        lastPosAdvancedAtMs = now
+        readyHealthySinceMs = 0L
+        rebufferTimestamps.clear()
     }
 
-    private fun clearBufferingWatchdog() {
-        bufferingWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-        bufferingWatchdogRunnable = null
+    private fun startLiveWatchdog() {
+        liveWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (!isLive) return
+        resetWatchdogTelemetry()
+        val watchdog = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || isWaitingReconnect) return
+                val p = player ?: return
+                val now = SystemClock.elapsedRealtime()
+                val state = p.playbackState
+
+                if (p.playWhenReady) {
+                    when (state) {
+                        Player.STATE_BUFFERING -> {
+                            readyHealthySinceMs = 0L
+                            if (bufferingStartedAtMs == 0L) bufferingStartedAtMs = now
+                            if (now - bufferingStartedAtMs >= BUFFERING_STALL_TIMEOUT_MS) {
+                                scheduleReconnect(0L, "Stream bloqueado en buffering")
+                                return
+                            }
+                        }
+                        Player.STATE_READY -> {
+                            bufferingStartedAtMs = 0L
+                            val pos = p.currentPosition
+                            if (lastObservedPosMs < 0L || pos != lastObservedPosMs) {
+                                lastObservedPosMs = pos
+                                lastPosAdvancedAtMs = now
+                                if (readyHealthySinceMs == 0L) {
+                                    readyHealthySinceMs = now
+                                } else if (reconnectAttempts > 0 && now - readyHealthySinceMs >= HEALTHY_STABILITY_RESET_MS) {
+                                    reconnectAttempts = 0
+                                    hideStatusOverlay()
+                                }
+                            } else if (now - lastPosAdvancedAtMs >= FREEZE_STALL_TIMEOUT_MS) {
+                                scheduleReconnect(0L, "Emisión congelada")
+                                return
+                            }
+                        }
+                        else -> Unit
+                    }
+                } else {
+                    bufferingStartedAtMs = 0L
+                    lastPosAdvancedAtMs = now
+                }
+                mainHandler.postDelayed(this, WATCHDOG_TICK_MS)
+            }
+        }
+        liveWatchdogRunnable = watchdog
+        mainHandler.postDelayed(watchdog, WATCHDOG_TICK_MS)
+    }
+
+    private fun stopLiveWatchdog() {
+        liveWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        liveWatchdogRunnable = null
     }
 
     private fun scheduleReconnect(resumePositionMs: Long, reason: String) {
-        if (isFinishing || isDestroyed) return
+        if (isFinishing || isDestroyed || isWaitingReconnect) return
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            Toast.makeText(
-                this,
-                "No se pudo restablecer la conexión ($reason). Pulsa «Reconectar».",
-                Toast.LENGTH_LONG
-            ).show()
+            hasFatalReconnectFailure = true
+            stopLiveWatchdog()
+            showStatusOverlay("⚠ $reason · Pulsa «Reconectar»")
+            playerView.showController()
             return
         }
         reconnectAttempts++
-        val delayMs = RECONNECT_BASE_DELAY_MS * reconnectAttempts
-        Toast.makeText(
-            this,
-            "Reconectando stream ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)…",
-            Toast.LENGTH_SHORT
-        ).show()
+        if (isLive && candidateUrls.size > 1 && reconnectAttempts % 2 == 0) {
+            candidateIndex = (candidateIndex + 1) % candidateUrls.size
+            useHlsFallback = activeStreamUrl().substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        }
+        val baseExp = (RECONNECT_BASE_DELAY_MS * (1L shl (reconnectAttempts - 1).coerceAtMost(4)))
+            .coerceAtMost(RECONNECT_MAX_DELAY_MS)
+        val jitter = ((baseExp * 0.1f) * (Math.random().toFloat() * 2f - 1f)).toLong()
+        val delayMs = (baseExp + jitter).coerceAtLeast(1_000L)
+
+        isWaitingReconnect = true
+        hasFatalReconnectFailure = false
+        showStatusOverlay("↻ Reconectando emisión ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS) en ${(delayMs / 1000.0).let { "%.1f".format(it) }}s…")
         cancelPendingCallbacks()
         val task = Runnable {
+            isWaitingReconnect = false
             if (!isFinishing && !isDestroyed) {
                 initPlayer(startPositionMs = if (isLive) 0L else resumePositionMs)
             }
@@ -559,12 +743,14 @@ class PlayerActivity : Activity() {
 
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
+            .setKeepPostFor302Redirects(true)
             .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(18_000)
-            .setUserAgent("XaviTV/1.0 (ExoPlayer; AndroidTV)")
+            .setReadTimeoutMs(12_000)
+            .setUserAgent("VLC/3.0.20 LibVLC/3.0.20")
+            .setDefaultRequestProperties(mapOf("Connection" to "keep-alive"))
 
         val dataSourceFactory = DefaultDataSource.Factory(applicationContext, httpDataSourceFactory)
-        val errorHandlingPolicy = DefaultLoadErrorHandlingPolicy(/* minimumLoadableRetryCount = */ 5)
+        val errorHandlingPolicy = DefaultLoadErrorHandlingPolicy(/* minimumLoadableRetryCount = */ 4)
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
@@ -584,30 +770,63 @@ class PlayerActivity : Activity() {
             progressiveFactory
         }
 
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                /* minBufferMs = */ if (isLive) 10_000 else 12_000,
-                /* maxBufferMs = */ if (isLive) 20_000 else 25_000,
-                /* bufferForPlaybackMs = */ if (isLive) 1_500 else 2_000,
-                /* bufferForPlaybackAfterRebufferMs = */ if (isLive) 3_500 else 4_000,
-            )
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setTargetBufferBytes(if (isLive) 14 * 1024 * 1024 else 20 * 1024 * 1024)
-            .setBackBuffer(0, false)
-            .build()
+        val loadControl = if (BuildConfig.FORCE_SOFTWARE_DECODER) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ if (isLive) 8_000 else 12_000,
+                    /* maxBufferMs = */ if (isLive) 16_000 else 22_000,
+                    /* bufferForPlaybackMs = */ 2_000,
+                    /* bufferForPlaybackAfterRebufferMs = */ 4_000,
+                )
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .setTargetBufferBytes(if (isLive) 12 * 1024 * 1024 else 18 * 1024 * 1024)
+                .setBackBuffer(0, false)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ if (isLive) 12_000 else 15_000,
+                    /* maxBufferMs = */ if (isLive) 25_000 else 30_000,
+                    /* bufferForPlaybackMs = */ 2_000,
+                    /* bufferForPlaybackAfterRebufferMs = */ 4_000,
+                )
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .setTargetBufferBytes(if (isLive) 20 * 1024 * 1024 else 28 * 1024 * 1024)
+                .setBackBuffer(0, false)
+                .build()
+        }
 
+        val streamUri = activeStreamUrl()
         val mediaItem = MediaItem.Builder()
-            .setUri(url)
+            .setUri(streamUri)
             .setMediaMetadata(MediaMetadata.Builder().setTitle(streamTitle).build())
             .build()
 
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
 
-        player = ExoPlayer.Builder(applicationContext, renderersFactory)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val playerBuilder = ExoPlayer.Builder(applicationContext, renderersFactory)
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+
+        if (isLive) {
+            playerBuilder.setLivePlaybackSpeedControl(
+                DefaultLivePlaybackSpeedControl.Builder()
+                    .setFallbackMaxPlaybackSpeed(1.04f)
+                    .setFallbackMinPlaybackSpeed(0.97f)
+                    .build()
+            )
+        }
+
+        player = playerBuilder
             .build()
             .also { p ->
                 playerView.player = p
@@ -625,28 +844,46 @@ class PlayerActivity : Activity() {
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        val now = SystemClock.elapsedRealtime()
                         when (playbackState) {
                             Player.STATE_READY -> {
-                                reconnectAttempts = 0
-                                clearBufferingWatchdog()
+                                bufferingStartedAtMs = 0L
+                                lastObservedPosMs = p.currentPosition
+                                lastPosAdvancedAtMs = now
+                                if (readyHealthySinceMs == 0L) readyHealthySinceMs = now
+                                hasFatalReconnectFailure = false
+                                hideStatusOverlay()
                             }
                             Player.STATE_BUFFERING -> {
-                                armBufferingWatchdog()
+                                readyHealthySinceMs = 0L
+                                if (bufferingStartedAtMs == 0L) bufferingStartedAtMs = now
+                                if (isLive && p.playWhenReady) {
+                                    rebufferTimestamps.addLast(now)
+                                    while (rebufferTimestamps.isNotEmpty() && now - rebufferTimestamps.first() > REBUFFER_STORM_WINDOW_MS) {
+                                        rebufferTimestamps.removeFirst()
+                                    }
+                                    if (rebufferTimestamps.size >= REBUFFER_STORM_THRESHOLD) {
+                                        rebufferTimestamps.clear()
+                                        scheduleReconnect(0L, "Microcortes frecuentes")
+                                    }
+                                }
                             }
                             Player.STATE_ENDED -> {
-                                clearBufferingWatchdog()
+                                bufferingStartedAtMs = 0L
                                 if (isLive) {
                                     scheduleReconnect(0L, "Corte de emisión")
                                 } else {
                                     saveResumePosition(commitSync = true, notifyUi = true)
                                 }
                             }
-                            else -> clearBufferingWatchdog()
+                            else -> {
+                                bufferingStartedAtMs = 0L
+                            }
                         }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        clearBufferingWatchdog()
+                        bufferingStartedAtMs = 0L
                         val currentPos = p.currentPosition
 
                         // 1. Si estaba en modo HLS y dio error de manifiesto, volver a ProgressiveMediaSource
@@ -684,8 +921,8 @@ class PlayerActivity : Activity() {
                             return
                         }
 
-                        // 4. Errores de red o corte de stream -> reconexión automática
-                        val isNetworkError = error.errorCode in listOf(
+                        // 4. Errores de red o corte de stream -> reconexión automática con backoff exponencial
+                        val isNetworkOrSourceError = isLive || error.errorCode in listOf(
                             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
                             PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
@@ -695,14 +932,10 @@ class PlayerActivity : Activity() {
                             PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
                             PlaybackException.ERROR_CODE_TIMEOUT,
                         )
-                        if (isNetworkError) {
+                        if (isNetworkOrSourceError) {
                             scheduleReconnect(currentPos, error.errorCodeName)
                         } else {
-                            Toast.makeText(
-                                this@PlayerActivity,
-                                "Error de reproducción (${error.errorCodeName})",
-                                Toast.LENGTH_LONG
-                            ).show()
+                            showStatusOverlay("⚠ Error de reproducción (${error.errorCodeName})")
                         }
                     }
                 }
@@ -713,7 +946,7 @@ class PlayerActivity : Activity() {
                 p.prepare()
                 p.playWhenReady = true
                 startPeriodicProgressSaver()
-                armBufferingWatchdog()
+                startLiveWatchdog()
             }
     }
 
@@ -749,11 +982,18 @@ class PlayerActivity : Activity() {
     override fun onStop() {
         super.onStop()
         cancelPendingCallbacks()
+        wasPausedByStop = true
+        wasPlayingBeforeStop = player?.isPlaying == true || player?.playWhenReady == true
         saveResumePosition(commitSync = true, notifyUi = true)
-        player?.pause()
+        if (isLive) {
+            releasePlayer()
+        } else {
+            player?.pause()
+        }
     }
 
     override fun onDestroy() {
+        unregisterNetworkRecoveryCallback()
         saveResumePosition(commitSync = true, notifyUi = true)
         playerView.player = null
         releasePlayer()
@@ -767,10 +1007,16 @@ class PlayerActivity : Activity() {
         private const val EXTRA_STREAM_TYPE = "stream_type"
         private const val EXTRA_STREAM_ID = "stream_id"
         private const val EXTRA_EPISODE_ID = "episode_id"
-        private const val MAX_RECONNECT_ATTEMPTS = 5
-        private const val RECONNECT_BASE_DELAY_MS = 2_500L
+        private const val MAX_RECONNECT_ATTEMPTS = 8
+        private const val RECONNECT_BASE_DELAY_MS = 1_500L
+        private const val RECONNECT_MAX_DELAY_MS = 20_000L
         private const val PERIODIC_PROGRESS_SAVE_MS = 10_000L
-        private const val BUFFERING_STALL_TIMEOUT_MS = 18_000L
+        private const val WATCHDOG_TICK_MS = 2_000L
+        private const val BUFFERING_STALL_TIMEOUT_MS = 12_000L
+        private const val FREEZE_STALL_TIMEOUT_MS = 10_000L
+        private const val HEALTHY_STABILITY_RESET_MS = 10_000L
+        private const val REBUFFER_STORM_WINDOW_MS = 30_000L
+        private const val REBUFFER_STORM_THRESHOLD = 4
 
         fun start(
             ctx: Context,

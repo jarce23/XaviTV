@@ -12,6 +12,7 @@ import coil.size.Precision
 import com.minuevaapp.tv.data.PlaylistStore
 import com.minuevaapp.tv.data.XtreamRepository
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -22,12 +23,16 @@ class MiTVApp : Application(), ImageLoaderFactory {
     lateinit var okHttpClient: OkHttpClient
         private set
 
+    lateinit var coilHttpClient: OkHttpClient
+        private set
+
     @Volatile
     var repo: XtreamRepository? = null
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
         okHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
@@ -35,29 +40,39 @@ class MiTVApp : Application(), ImageLoaderFactory {
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectionPool(sharedPool)
+            .build()
+
+        // Cliente aislado para carátulas/logos: evita que URLs de imágenes muertas saturen las llamadas de la API Xtream
+        coilHttpClient = okHttpClient.newBuilder()
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 16
+                    maxRequestsPerHost = 6
+                }
+            )
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .build()
 
         store = PlaylistStore(this)
-        store.active()?.let { repo = XtreamRepository(it, okHttpClient) }
+        store.active().let { repo = XtreamRepository(it, okHttpClient) }
     }
 
     override fun newImageLoader(): ImageLoader {
-        // Detectar límite de RAM del dispositivo (Fire TV / Android TV suelen tener 1 GB - 2 GB)
+        // Detectar límite de RAM del dispositivo (Fire TV Stick suele tener 1 GB - 1,5 GB de RAM)
         val maxHeapBytes = Runtime.getRuntime().maxMemory()
-        val maxCapBytes = if (BuildConfig.FORCE_SOFTWARE_DECODER || maxHeapBytes <= 256L * 1024 * 1024) {
-            16L * 1024 * 1024
-        } else {
-            24L * 1024 * 1024
-        }
+        val isLowRam = BuildConfig.FORCE_SOFTWARE_DECODER || maxHeapBytes <= 256L * 1024 * 1024
+        val maxCapBytes = if (isLowRam) 12L * 1024 * 1024 else 20L * 1024 * 1024
         val strictMaxCacheBytes = (maxHeapBytes / 10).coerceAtMost(maxCapBytes).toInt()
 
         return ImageLoader.Builder(this)
-            .okHttpClient(okHttpClient)
+            .okHttpClient(coilHttpClient)
             .precision(Precision.INEXACT)
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowRgb565(true)
-            .allowHardware(true)
+            .allowHardware(!BuildConfig.FORCE_SOFTWARE_DECODER)
             .crossfade(if (BuildConfig.FORCE_SOFTWARE_DECODER) 0 else 120)
             .respectCacheHeaders(false)
             .memoryCache {

@@ -1,5 +1,6 @@
 package com.minuevaapp.tv.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -330,7 +331,9 @@ fun NetworkImage(
             .data(cleanUrl)
             .size(targetWidthPx, targetHeightPx)
             .precision(Precision.INEXACT)
+            .bitmapConfig(Bitmap.Config.RGB_565)
             .allowRgb565(true)
+            .allowHardware(!BuildConfig.FORCE_SOFTWARE_DECODER)
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(CachePolicy.ENABLED)
             .crossfade(if (BuildConfig.FORCE_SOFTWARE_DECODER) 0 else 120)
@@ -411,6 +414,23 @@ fun PosterCard(
                         )
                     )
             )
+            if (clampedProgress >= 0.95f) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .background(BetisGreenDark.copy(alpha = 0.92f), RoundedCornerShape(6.dp))
+                        .border(1.dp, GoldLight, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "✓ Visto",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GoldLight,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
             if (isFavorite) {
                 Box(
                     Modifier

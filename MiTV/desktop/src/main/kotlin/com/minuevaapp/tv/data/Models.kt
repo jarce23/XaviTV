@@ -1,8 +1,24 @@
 package com.minuevaapp.tv.data
 
+import androidx.compose.runtime.Immutable
 import com.google.gson.JsonElement
 import com.google.gson.annotations.SerializedName
 
+/** Normaliza la URL base de un servidor Xtream Codes eliminando espacios y barras `/` finales. */
+fun normalizeXtreamServerUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val withScheme = if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        "http://$trimmed"
+    } else {
+        trimmed
+    }
+    return withScheme.trimEnd('/')
+}
+
+@Immutable
 data class Playlist(
     val name: String,
     val serverUrl: String,
@@ -19,6 +35,9 @@ data class Playlist(
 
     val effectiveM3uUrl: String
         get() = m3uUrl?.takeIf { it.isNotBlank() } ?: serverUrl
+
+    val normalizedServerUrl: String
+        get() = normalizeXtreamServerUrl(serverUrl)
 
     companion object {
         const val TYPE_XTREAM = "XTREAM"
